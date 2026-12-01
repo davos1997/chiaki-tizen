@@ -183,6 +183,9 @@ struct BridgeState
 	// session
 	ChiakiSession session;
 	bool session_active = false;
+	// Set while the app deliberately tears a session down, so the QUIT event
+	// chiaki raises during join isn't reported to JS as a fresh disconnect.
+	std::atomic<bool> session_stopping{false};
 	ChiakiOpusDecoder opus_decoder;
 	bool opus_decoder_active = false;
 	std::unique_ptr<chiaki_tizen::EmssPlayer> player;
@@ -200,6 +203,9 @@ struct BridgeState
 	ws_client *psn_ws = nullptr;
 	std::thread psn_ws_thread;
 	std::atomic<bool> psn_ws_running{false};
+	// Bumped on every open/close so a detached old listener thread can tell it
+	// has been superseded and must not touch shared state or emit events.
+	std::atomic<unsigned> psn_ws_gen{0};
 	int psn_ctrl_fd = -1;
 	int psn_data_fd = -1;
 
@@ -447,7 +453,8 @@ void OpusSettingsCb(uint32_t channels, uint32_t rate, void *user)
 			fields += JsonEscape(chiaki_quit_reason_string(event->quit.reason));
 			fields += "\",\"isError\":";
 			fields += chiaki_quit_reason_is_error(event->quit.reason) ? "true" : "false";
-				EmitEvent("quit", fields);
+				if(!state || !state->session_stopping.load())
+					EmitEvent("quit", fields);
 				break;
 			}
 			case CHIAKI_EVENT_REGIST:
@@ -945,6 +952,33 @@ CT_EXPORT void ct_regist_stop()
 namespace
 {
 
+// Worker-thread only. Fully tears down the current session (if any) so the
+// next start begins from a clean slate. Previously a session that ended on its
+// own (console closed it, network drop, PS-menu quit) left session_active=true
+// until JS happened to call ct_session_stop, so the *next* connection was
+// rejected with "internal error (bad state)" — the "only connects once" bug.
+void TeardownSession()
+{
+	if(!g_state || !g_state->session_active)
+		return;
+	g_state->session_stopping = true;
+	chiaki_session_stop(&g_state->session);
+	chiaki_session_join(&g_state->session);
+	if(g_state->opus_decoder_active)
+	{
+		chiaki_opus_decoder_fini(&g_state->opus_decoder);
+		g_state->opus_decoder_active = false;
+	}
+	chiaki_session_fini(&g_state->session);
+	if(g_state->player)
+	{
+		g_state->player->Stop();
+		g_state->player.reset();
+	}
+	g_state->session_active = false;
+	g_state->session_stopping = false;
+}
+
 // Dispatched to the worker: chiaki_session_init resolves the host via
 // getaddrinfo (needs working host bindings) and chiaki_session_start spawns
 // the session thread. Like RegistStartImpl, every failure path must emit an
@@ -969,6 +1003,11 @@ namespace
 	bool want_hevc = requested_codec == CHIAKI_CODEC_H265
 		|| requested_codec == CHIAKI_CODEC_H265_HDR;
 	bool want_hdr = requested_codec == CHIAKI_CODEC_H265_HDR;
+	if(g_state && g_state->session_active)
+	{
+		CHIAKI_LOGI(&g_state->log, "previous session still allocated; tearing it down before reconnecting");
+		TeardownSession();
+	}
 	if(!g_state || g_state->session_active)
 	{
 		EmitEvent("quit", "\"reason\":\"internal error (bad state)\",\"isError\":true");
@@ -1039,6 +1078,11 @@ namespace
 	g_state->video_append_failures = 0;
 	g_state->frames_lost_total = 0;
 
+	if(g_state->player)
+	{
+		g_state->player->Stop();
+		g_state->player.reset();
+	}
 	g_state->player.reset(new chiaki_tizen::EmssPlayer("stream-video", g_ultra_low_latency.load()));
 	if(!g_state->player->Start(video_cfg, chiaki_tizen::AudioConfig{}))
 	{
@@ -1093,6 +1137,7 @@ namespace
 		const char *data1_b64, const char *data2_b64, const char *custom_data1_b64,
 		int ctrl_fd, int data_fd, const char *ps_ip, int ps_ctrl_port, const char *local_ip)
 	{
+		TeardownSession();
 		if(!g_state || g_state->session_active)
 		{
 			EmitEvent("autoRegistFinished", "\"success\":false,\"error\":\"internal error (bad state)\"");
@@ -1298,8 +1343,9 @@ static int PsnUdpFdForPortType(int port_type)
 }
 
 // Runs on its own worker thread for the lifetime of the push channel.
-static void PsnWsListen(std::string token, std::string fqdn)
+static void PsnWsListen(std::string token, std::string fqdn, unsigned gen)
 {
+	auto current = [gen]() { return g_state && g_state->psn_ws_gen.load() == gen; };
 	std::string auth = "Authorization: Bearer " + token;
 	const char *headers[] = {
 		auth.c_str(),
@@ -1326,55 +1372,90 @@ static void PsnWsListen(std::string token, std::string fqdn)
 	ws_status s = ws_connect(&cfg, &c);
 	if(s != WS_OK)
 	{
-		EmitEvent("psnWsClosed", std::string("\"reason\":\"") + ws_strerror(s) + "\"");
+		// Previously psn_ws_running stayed true here, so every later
+		// ct_psn_ws_open was silently ignored and remote connects timed out
+		// waiting for psnWsOpen until the app was restarted.
+		if(current())
+		{
+			g_state->psn_ws_running = false;
+			EmitEvent("psnWsClosed", std::string("\"reason\":\"") + ws_strerror(s) + "\"");
+		}
 		return;
 	}
-	if(g_state)
-		g_state->psn_ws = c;
+	if(!current())
+	{
+		ws_close(c);
+		return;
+	}
+	g_state->psn_ws = c;
 	EmitEvent("psnWsOpen");
 
 	std::vector<uint8_t> buf(65536);
 	int opcode = 0;
 	size_t n = 0;
-	while(g_state && g_state->psn_ws_running.load())
+	int consecutive_errors = 0;
+	while(current() && g_state->psn_ws_running.load())
 	{
 		ws_status r = ws_recv(c, buf.data(), buf.size(), &opcode, &n);
 		if(r == WS_ERR_CLOSED)
 			break;
 		if(r != WS_OK)
+		{
+			// Don't spin forever on a dead socket.
+			if(++consecutive_errors >= 20)
+				break;
 			continue;
+		}
+		consecutive_errors = 0;
+		if(!current())
+			break;
 		if(opcode == WS_OP_TEXT || opcode == WS_OP_BIN)
 			EmitEvent("psnNotification", "\"data\":\"" + b64(buf.data(), n) + "\"");
 	}
-	ws_close(c);
-	if(g_state)
+	bool was_current = current();
+	if(was_current)
+	{
 		g_state->psn_ws = nullptr;
-	EmitEvent("psnWsClosed", "\"reason\":\"ended\"");
+		g_state->psn_ws_running = false;
+	}
+	ws_close(c);
+	if(was_current)
+		EmitEvent("psnWsClosed", "\"reason\":\"ended\"");
+}
+
+// Worker-thread only: abandon the current push listener (if any). The old
+// thread is detached; the generation bump stops it touching shared state.
+static void PsnWsStop()
+{
+	if(!g_state)
+		return;
+	g_state->psn_ws_gen++;
+	g_state->psn_ws_running = false;
+	g_state->psn_ws = nullptr;
+	if(g_state->psn_ws_thread.joinable())
+		g_state->psn_ws_thread.detach();
 }
 
 // Open the authenticated push WebSocket (JS cannot set the required headers).
+// Re-opening replaces any previous channel instead of being ignored.
 CT_EXPORT int ct_psn_ws_open(const char *token, const char *fqdn)
 {
 	std::string t = token ? token : "";
 	std::string f = fqdn ? fqdn : "";
 	DispatchToWorker([t, f]() {
-		if(!g_state || g_state->psn_ws_running.load())
+		if(!g_state)
 			return;
+		PsnWsStop();
+		unsigned gen = g_state->psn_ws_gen.load();
 		g_state->psn_ws_running = true;
-		g_state->psn_ws_thread = std::thread(PsnWsListen, t, f);
+		g_state->psn_ws_thread = std::thread(PsnWsListen, t, f, gen);
 	});
 	return 0;
 }
 
 CT_EXPORT void ct_psn_ws_close()
 {
-	DispatchToWorker([]() {
-		if(!g_state)
-			return;
-		g_state->psn_ws_running = false;
-		if(g_state->psn_ws_thread.joinable())
-			g_state->psn_ws_thread.detach(); // ws_recv unblocks and the thread exits
-	});
+	DispatchToWorker([]() { PsnWsStop(); });
 }
 
 // Discover our public IP:port mappings (candidates) via STUN, retaining the
@@ -1525,25 +1606,9 @@ CT_EXPORT int ct_psn_punch(const char *candidates_csv, int port_type /*0=ctrl,1=
 CT_EXPORT void ct_session_stop()
 {
 	// chiaki_session_join blocks until the session thread exits — illegal on
-	// the browser main thread; must run on the worker.
-	DispatchToWorker([]() {
-		if(!g_state || !g_state->session_active)
-			return;
-		chiaki_session_stop(&g_state->session);
-		chiaki_session_join(&g_state->session);
-		if(g_state->opus_decoder_active)
-		{
-			chiaki_opus_decoder_fini(&g_state->opus_decoder);
-			g_state->opus_decoder_active = false;
-		}
-		chiaki_session_fini(&g_state->session);
-		if(g_state->player)
-		{
-			g_state->player->Stop();
-			g_state->player.reset();
-		}
-		g_state->session_active = false;
-	});
+	// the browser main thread; must run on the worker. Idempotent: safe to call
+	// after the session already quit on its own.
+	DispatchToWorker([]() { TeardownSession(); });
 }
 
 CT_EXPORT void ct_session_set_login_pin(const char *pin)

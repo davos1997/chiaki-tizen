@@ -94,6 +94,9 @@ EOF
 		cat "$BUILD_DIR/chiaki-tizen.js"
 	} > "$APP_DIR/wasm_modules/chiaki-tizen.js"
 	cp "$BUILD_DIR/chiaki-tizen.wasm" "$APP_DIR/wasm_modules/"
+	# fastcomp + pthreads emits the static memory image separately; the
+	# loader fetches it from wasm_modules/ at startup.
+	if [ -f "$BUILD_DIR/chiaki-tizen.js.mem" ]; then cp "$BUILD_DIR/chiaki-tizen.js.mem" "$APP_DIR/wasm_modules/"; fi
 	python3 - "$APP_DIR/wasm_modules/chiaki-tizen.js" <<'EOF'
 from pathlib import Path
 import sys

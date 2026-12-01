@@ -128,7 +128,10 @@ var state = {
   streamMilestones: {},
   streamIssues: [],
   streamSummary: null,
-  remoteButtons: 0       // buttons held via TV remote during stream
+  remoteButtons: 0,      // buttons held via TV remote during stream
+  tvIp: '',              // TV's own IPv4, used to tell LAN consoles from remote ones
+  discoveryStartedAt: 0, // first discovery start this launch
+  pendingConnectTimer: null
 };
 
 applyAutoPerformanceUi();
@@ -910,6 +913,7 @@ function startDiscovery() {
   if (!C) return;
   var bcast = state.broadcastAddr || '255.255.255.255';
   var hosts = savedHostsCsv();
+  if (!state.discoveryStartedAt) state.discoveryStartedAt = Date.now();
   if (window.__ctReport)
     window.__ctReport('discovery', 'broadcast ' + bcast + ' + ' +
       (hosts ? hosts.split(',').length : 0) + ' unicast');
@@ -940,6 +944,7 @@ function computeBroadcastAddr(cb) {
       tizen.systeminfo.getPropertyValue(key, function(info) {
         var ip = info && info.ipAddress;
         if (ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && ip !== '0.0.0.0') {
+          state.tvIp = ip;
           var p = ip.split('.'); p[3] = '255';
           cb(p.join('.'));
         } else { tryNext(); }
@@ -1500,11 +1505,77 @@ function activateConsole(card) {
   // right registration when a console is listed under more than one account.
   var entry = card.dataset.id ? findConsoleById(card.dataset.id) : null;
   if (!entry || !entry.registKeyB64) { openRegist(host, ps5); return; }
-  var onLan = !!state.discovered[entry.host];
+  connectSavedConsole(entry);
+}
+
+// Same /24 as the TV and a private address => the console is on this LAN.
+function isPrivateIpv4(ip) {
+  return /^10\./.test(ip) || /^192\.168\./.test(ip) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+}
+function sameSubnetAsTv(host) {
+  if (!state.tvIp || !host || !/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
+  return state.tvIp.split('.').slice(0, 3).join('.') ===
+    host.split('.').slice(0, 3).join('.');
+}
+
+// How long to wait for discovery to answer before deciding a console is not on
+// the LAN. Discovery replies normally arrive within ~1-2s of app start.
+var DISCOVERY_GRACE_MS = 6000;
+
+// Decide local vs. internet Remote Play. Previously *any* console that hadn't
+// answered discovery yet (e.g. picked straight after launch, or when the
+// router drops broadcast replies) was sent down the experimental PSN internet
+// path, which surfaced as "PSN authentication" errors even though the console
+// was sitting on the same network. Local is now preferred whenever the console
+// is plausibly on the LAN; internet play is only used when it clearly isn't.
+function connectSavedConsole(entry) {
+  if (state.pendingConnectTimer) {
+    clearTimeout(state.pendingConnectTimer);
+    state.pendingConnectTimer = null;
+  }
+  var discovered = !!state.discovered[entry.host];
+  var lanAddress = isPrivateIpv4(entry.host) &&
+    (sameSubnetAsTv(entry.host) || !state.tvIp);
   var token = REMOTE_PLAY_INTERNET_ENABLED
     && window.ChiakiPSN && window.ChiakiPSN.loadToken && window.ChiakiPSN.loadToken();
-  if (!onLan && token) startRemoteStream(entry);
-  else startStream(entry);
+
+  if (discovered || lanAddress || !token) {
+    if (window.__ctReport)
+      window.__ctReport('route', 'local (discovered=' + discovered + ' lanAddress=' + lanAddress + ')');
+    startStream(entry);
+    return;
+  }
+
+  // Not discovered and not obviously local. If discovery only just started,
+  // give it a moment before falling back to internet play.
+  var waited = state.discoveryStartedAt ? (Date.now() - state.discoveryStartedAt) : 0;
+  if (waited < DISCOVERY_GRACE_MS) {
+    var remaining = DISCOVERY_GRACE_MS - waited;
+    show('stream');
+    var ov = document.getElementById('stream-overlay');
+    ov.classList.remove('hidden', 'error');
+    document.getElementById('stream-status').textContent =
+      'Looking for console on your network\u2026';
+    var deadline = Date.now() + remaining;
+    (function poll() {
+      if (state.discovered[entry.host]) {
+        state.pendingConnectTimer = null;
+        startStream(entry);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        state.pendingConnectTimer = null;
+        if (window.__ctReport) window.__ctReport('route', 'remote (not found on LAN)');
+        startRemoteStream(entry);
+        return;
+      }
+      state.pendingConnectTimer = setTimeout(poll, 250);
+    })();
+    return;
+  }
+  if (window.__ctReport) window.__ctReport('route', 'remote (not found on LAN)');
+  startRemoteStream(entry);
 }
 
 // Over-the-internet stream via the PSN signaling flow (psn-signaling.js).
@@ -2379,8 +2450,17 @@ function startStream(saved) {
 }
 
 function stopStream() {
+  if (state.pendingConnectTimer) {
+    // Back pressed while still waiting for discovery: cancel and go back.
+    clearTimeout(state.pendingConnectTimer);
+    state.pendingConnectTimer = null;
+    if (!state.streaming) { show('consoles'); renderConsoleList(); return; }
+  }
   if (!state.streaming) return;
+  var wasRemote = state.currentIsRemote;
   state.streaming = false;
+  if (wasRemote && window.ChiakiTizen && window.ChiakiTizen.psnTransport)
+    window.ChiakiTizen.psnTransport.wsClose();
   state.currentHost = null;
   state.currentIsPs5 = false;
   state.currentIsRemote = false;
@@ -2400,9 +2480,19 @@ function onStreamConnected() {
 }
 
 function onStreamQuit(ev) {
+  // A quit for a session we already stopped ourselves (Back/Return) — the
+  // UI has moved on; don't flash "Disconnected" or yank focus away.
+  if (!state.streaming) return;
   markStreamMilestone('quitAt');
   setFailureStage('stream-quit', ev.reason || 'unknown');
+  var wasRemote = state.currentIsRemote;
   state.streaming = false;
+  // Free the native session now. Without this, a session that ended on its
+  // own (console closed it, network drop, error) stayed allocated in the
+  // wasm bridge and the next connect failed with "internal error (bad state)".
+  if (C) C.sessionStop();
+  if (wasRemote && window.ChiakiTizen && window.ChiakiTizen.psnTransport)
+    window.ChiakiTizen.psnTransport.wsClose();
   state.currentHost = null;
   state.currentIsPs5 = false;
   state.currentIsRemote = false;
@@ -2414,7 +2504,11 @@ function onStreamQuit(ev) {
   overlay.classList.add('error');
   document.getElementById('stream-status').textContent =
     'Disconnected: ' + (ev.reason || 'unknown');
-  setTimeout(function() { show('consoles'); renderConsoleList(); }, 2000);
+  setTimeout(function() {
+    if (state.streaming || state.screen !== 'stream') return;
+    show('consoles');
+    renderConsoleList();
+  }, 2000);
 }
 
 function onLoginPinRequest(ev) {

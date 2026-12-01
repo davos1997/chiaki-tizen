@@ -166,16 +166,47 @@ function saveOnlineId(json) {
   saveCurrentProfile();
 }
 
+// Read a short, token-free snippet of an error body for diagnostics.
+function errorDetail(r) {
+  return r.text().then(function(t) {
+    var msg = '';
+    try {
+      var j = JSON.parse(t);
+      msg = j.error_description || j.error || (j.error && j.error.message) || '';
+      if (!msg && j.error && typeof j.error === 'object') msg = j.error.message || '';
+    } catch (e) { msg = String(t || ''); }
+    msg = String(msg).replace(/[A-Za-z0-9_\-]{24,}/g, '[redacted]').slice(0, 160);
+    return msg;
+  }, function() { return ''; });
+}
+
+function PsnAuthError(message, needsLogin) {
+  var e = new Error(message);
+  e.psnAuth = true;
+  e.needsLogin = !!needsLogin;
+  return e;
+}
+
 function tokenPost(body) {
   return fetch(PSN.tokenUrl, {
     method: 'POST',
     headers: {
       Authorization: basicAuthHeader(),
-      'Content-Type': 'application/x-www-form-urlencoded'
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json'
     },
     body: formEncode(body)
   }).then(function(r) {
-    if (!r.ok) throw new Error('PSN token request failed: ' + r.status);
+    if (!r.ok) {
+      return errorDetail(r).then(function(detail) {
+        // 400 invalid_grant / 401 => the code or refresh token is no longer
+        // valid (Sony refresh tokens expire after a while, and redirect codes
+        // are single-use and short-lived). The user must sign in again.
+        var needsLogin = r.status === 400 || r.status === 401;
+        throw PsnAuthError('PSN sign-in failed (' + r.status + (detail ? ': ' + detail : '') + ')' +
+          (needsLogin ? ' \u2014 sign in to PSN again in Settings' : ''), needsLogin);
+      });
+    }
     return r.json();
   }).then(saveTokenBundle);
 }
@@ -194,22 +225,39 @@ function exchangeRedirect(input) {
   });
 }
 
+// One refresh at a time: concurrent callers share the same in-flight request
+// so a rotated refresh token isn't spent twice.
+var refreshInFlight = null;
 function refreshToken() {
+  if (refreshInFlight) return refreshInFlight;
   var refresh = localStorage.getItem('psnRefreshToken') || '';
-  if (!refresh) return Promise.reject(new Error('no PSN refresh token saved'));
-  return tokenPost({
+  if (!refresh)
+    return Promise.reject(PsnAuthError('PSN login has expired \u2014 sign in to PSN again in Settings', true));
+  refreshInFlight = tokenPost({
     grant_type: 'refresh_token',
     refresh_token: refresh,
     scope: PSN.scope,
     redirect_uri: PSN.redirectUri
+  }).then(function(token) {
+    refreshInFlight = null;
+    return token;
+  }, function(e) {
+    refreshInFlight = null;
+    throw e;
   });
+  return refreshInFlight;
 }
 
+// Return a usable access token, refreshing first when it is expired *or* when
+// we don't know its expiry (tokens from prefill.json / older builds had none,
+// so they were used forever after Sony expired them ~1h later -> 401s).
 function ensureAccessToken() {
   var token = loadToken();
-  if (!token) return Promise.reject(new Error('no PSN login saved'));
+  var hasRefresh = !!localStorage.getItem('psnRefreshToken');
+  if (!token && !hasRefresh)
+    return Promise.reject(PsnAuthError('not signed in to PSN \u2014 sign in from Settings first', true));
   var expiry = parseInt(localStorage.getItem('psnTokenExpiresAt') || '0', 10);
-  if (expiry && Date.now() > expiry)
+  if (!token || ((!expiry || Date.now() > expiry) && hasRefresh))
     return refreshToken();
   return Promise.resolve(token);
 }
@@ -509,22 +557,36 @@ function ensureConsoleDuid(consoleEntry) {
 }
 
 // --- REST -------------------------------------------------------------------
-function getJson(url) {
-  return fetch(url, { headers: authHeaders() }).then(function(r) {
-    if (!r.ok) throw new Error('GET ' + url + ' -> ' + r.status);
-    return r.json();
+// Authenticated PSN request. On 401/403 the access token is refreshed once
+// and the request retried, instead of failing the whole connect with an
+// opaque "-> 401" the moment the hourly token lapses.
+function psnFetch(method, url, body, retried) {
+  var init = { method: method, headers: authHeaders(body !== undefined
+    ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+    : { Accept: 'application/json' }) };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  return fetch(url, init).then(function(r) {
+    if ((r.status === 401 || r.status === 403) && !retried &&
+        localStorage.getItem('psnRefreshToken')) {
+      return refreshToken().then(function() {
+        return psnFetch(method, url, body, true);
+      });
+    }
+    if (!r.ok) {
+      return errorDetail(r).then(function(detail) {
+        var path = url.replace(/^https:\/\/[^/]+/, '').split('?')[0];
+        if (r.status === 401 || r.status === 403)
+          throw PsnAuthError('PSN rejected the login (' + r.status + ' on ' + path + ')' +
+            ' \u2014 sign in to PSN again in Settings', true);
+        throw new Error(method + ' ' + path + ' -> ' + r.status + (detail ? ' (' + detail + ')' : ''));
+      });
+    }
+    if (r.status === 204) return {};
+    return r.text().then(function(t) { return t ? JSON.parse(t) : {}; });
   });
 }
-function postJson(url, body) {
-  return fetch(url, {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(body)
-  }).then(function(r) {
-    if (!r.ok) throw new Error('POST ' + url + ' -> ' + r.status);
-    return r.status === 204 ? {} : r.json();
-  });
-}
+function getJson(url) { return psnFetch('GET', url); }
+function postJson(url, body) { return psnFetch('POST', url, body); }
 
 // 1. Create a remote play session and learn the push-WS FQDN.
 function createSession() {
@@ -749,6 +811,14 @@ function preparePsnConnection(consoleEntry) {
   state.console = consoleEntry;
   state.localCandidates = [];
   state.remoteCandidates = [];
+  state.sessionId = null;
+  state.wsFqdn = null;
+  state.hashedConsoleB64 = null;
+  state.sidConsole = 0;
+  state._ctrl = null;
+  // Drop any waiters left over from a previous, failed attempt so a stale
+  // timeout can't fire into this one.
+  Object.keys(waiters).forEach(function(k) { delete waiters[k]; });
   resetRegistData();
   var T = window.ChiakiTizen.psnTransport;
 
@@ -758,10 +828,14 @@ function preparePsnConnection(consoleEntry) {
     .then(createSession)
     .then(function() {
       if (!state.wsFqdn) throw new Error('no push-WS FQDN from PSN');
-      T.wsOpen(state.token, state.wsFqdn);
+      // loadToken() picks up a token refreshed during the REST calls above.
+      T.wsOpen(loadToken(), state.wsFqdn);
       return waitFor('psnWsOpen', 15000);
     })
-    .then(startConsoleSession)
+    .then(function(ws) {
+      if (ws && ws.error) throw new Error(ws.error);
+      return startConsoleSession();
+    })
     .then(function() {
       T.stunGather(STUN_HOST, STUN_PORT);
       return waitFor('psnStun', 8000);
@@ -810,7 +884,12 @@ function preparePsnConnection(consoleEntry) {
         psIp: chosen.ip || '', psCtrlPort: chosen.port || 9295
       };
     })
-    .catch(function(e) { state.phase = 'error'; throw e; });
+    .catch(function(e) {
+      state.phase = 'error';
+      // Close the push channel so the next attempt can open a fresh one.
+      try { if (T && T.wsClose) T.wsClose(); } catch (ignored) {}
+      throw e;
+    });
 }
 
 // Full flow orchestrator: session -> push WS -> STUN -> offer -> await answer
@@ -840,7 +919,14 @@ function cryptoRandomHex(nbytes) {
 function onTransportEvent(ev) {
   switch (ev.type) {
     case 'psnWsOpen': state.phase = 'ws'; resolveWaiter('psnWsOpen', ev); break;
-    case 'psnWsClosed': if (state.phase !== 'starting') state.phase = 'idle'; break;
+    case 'psnWsClosed':
+      if (waiters.psnWsOpen) {
+        var w = waiters.psnWsOpen;
+        delete waiters.psnWsOpen;
+        w({ error: 'PSN push channel failed: ' + (ev.reason || 'closed') });
+      }
+      if (state.phase !== 'starting') state.phase = 'idle';
+      break;
     case 'psnNotification':
       try { onNotification(JSON.parse(atobUtf8(ev.data))); } catch (e) {}
       break;

@@ -888,7 +888,6 @@ function onCoreReady() {
   state.lastFailureStage = 'none';
   state.lastFailureReason = '';
   setModuleStatus('Chiaki core ready', false);
-  if (C && C.compatProbe) C.compatProbe();
   // Discovery is a UDP broadcast; global 255.255.255.255 is often dropped on
   // TVs/APs, so prefer the TV's subnet-directed broadcast (x.y.z.255). Saved
   // consoles are also pinged directly (unicast) so their status works even if
@@ -896,6 +895,9 @@ function onCoreReady() {
   computeBroadcastAddr(function(bcast) {
     state.broadcastAddr = bcast;
     startDiscovery();
+    scheduleDiscoveryWatchdog();
+    // Diagnostics probe runs after discovery is up, never ahead of it.
+    setTimeout(function() { if (C && C.compatProbe) C.compatProbe(); }, 4000);
   });
   renderConsoleList();
   startNatProbe(false);
@@ -919,6 +921,24 @@ function startDiscovery() {
       (hosts ? hosts.split(',').length : 0) + ' unicast');
   C.discoveryStart(bcast, hosts);
 }
+// If nothing has answered shortly after start, restart discovery a couple of
+// times (Wi-Fi may still be settling right after the TV wakes / app launch).
+function scheduleDiscoveryWatchdog() {
+  var attempts = 0;
+  (function check() {
+    setTimeout(function() {
+      if (Object.keys(state.discovered).length || attempts >= 2) return;
+      attempts++;
+      if (window.__ctReport) window.__ctReport('discovery', 'no replies yet; restarting (attempt ' + attempts + ')');
+      computeBroadcastAddr(function(bcast) {
+        state.broadcastAddr = bcast;
+        restartDiscovery();
+        check();
+      });
+    }, 8000);
+  })();
+}
+
 // Re-run discovery after the saved list changes so new consoles get polled
 // (and removed ones stop). Stop then start are queued in order on the worker.
 function restartDiscovery() {

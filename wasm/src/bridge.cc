@@ -732,8 +732,12 @@ CT_EXPORT void ct_set_playback_mode(int compatibility_mode)
 
 CT_EXPORT int ct_compat_probe()
 {
+	// Diagnostics only. Run on a throwaway thread rather than the shared
+	// worker: the EMSS/socket probing used to sit in the worker queue *ahead
+	// of* discovery at startup, so if it stalled on a given TV, discovery
+	// (and everything after it) never ran.
 	DispatchToWorker([]() {
-		CompatProbeImpl();
+		std::thread([]() { CompatProbeImpl(); }).detach();
 	});
 	return 0;
 }
@@ -755,23 +759,36 @@ CT_EXPORT int ct_discovery_start(const char *broadcast_addr, const char *hosts_c
 		if(!g_state || g_state->discovery_active)
 			return;
 
-		std::string bcast = addr.empty() ? "255.255.255.255" : addr;
+		// chiaki's discovery service only sends to the extra targets
+		// (broadcast_addrs) when send_addr is exactly 255.255.255.255. We
+		// used to pass the subnet broadcast (x.y.z.255) as send_addr, which
+		// silently disabled the unicast pings to saved consoles — so on
+		// networks that drop one kind of broadcast (common between Wi-Fi and
+		// wired clients) the console was never found. Always use the global
+		// broadcast as send_addr and put the subnet broadcast + saved console
+		// IPs in the target list, so all three are sent every ping.
+		const std::string global_bcast = "255.255.255.255";
+		std::string bcast = global_bcast;
+		std::string subnet_bcast = (addr.empty() || addr == global_bcast) ? "" : addr;
 
-		// send_addr MUST be a real sockaddr with the family set — the service
-		// reads sa_family from it at init and resolves send_host into it. (This
-		// was previously left zeroed, which broke discovery entirely.)
 		struct sockaddr_in send_sin;
 		memset(&send_sin, 0, sizeof(send_sin));
 		send_sin.sin_family = AF_INET;
 		send_sin.sin_addr.s_addr = inet_addr(bcast.c_str());
 
-		// Per-host unicast targets from the saved console list.
 		std::vector<struct sockaddr_storage> targets;
-		size_t p = 0;
-		while(p < hosts.size())
+		std::string all_hosts = subnet_bcast;
+		if(!hosts.empty())
 		{
-			size_t comma = hosts.find(',', p);
-			std::string ip = hosts.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
+			if(!all_hosts.empty()) all_hosts += ",";
+			all_hosts += hosts;
+		}
+		const std::string &hosts_list = all_hosts;
+		size_t p = 0;
+		while(p < hosts_list.size())
+		{
+			size_t comma = hosts_list.find(',', p);
+			std::string ip = hosts_list.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
 			while(!ip.empty() && (ip.front() == ' ' || ip.front() == '\t')) ip.erase(ip.begin());
 			while(!ip.empty() && (ip.back() == ' ' || ip.back() == '\t')) ip.pop_back();
 			if(!ip.empty())
@@ -817,8 +834,9 @@ CT_EXPORT int ct_discovery_start(const char *broadcast_addr, const char *hosts_c
 		}
 		g_state->discovery_active = true;
 		CHIAKI_LOGI(&g_state->log,
-			"discovery started; broadcast %s + %zu unicast target(s) (ports %d/%d)",
-			bcast.c_str(), targets.size(), CHIAKI_DISCOVERY_PORT_PS4, CHIAKI_DISCOVERY_PORT_PS5);
+			"discovery started; broadcast %s + subnet %s + %zu target(s) total (ports %d/%d)",
+			bcast.c_str(), subnet_bcast.empty() ? "-" : subnet_bcast.c_str(), targets.size(),
+			CHIAKI_DISCOVERY_PORT_PS4, CHIAKI_DISCOVERY_PORT_PS5);
 	});
 	return 0;
 }

@@ -465,6 +465,99 @@
 
 <!-- WASM module (Samsung Emscripten output), placed here by build.sh -->
 <script>
+  // -------------------------------------------------------------------------
+  // Crash/freeze log that survives the app dying.
+  // The last lines of the log are saved to localStorage as they happen
+  // (immediately for important markers). A "running" flag is set at launch
+  // and cleared on a clean exit; if it's still set at the next launch, the
+  // previous run froze or crashed, and its last lines are shown full-screen
+  // in large text so they can be photographed.
+  // -------------------------------------------------------------------------
+  (function() {
+    var LOG_KEY = 'ctLastRunLog', RUN_KEY = 'ctRunning';
+    var buf = [], dirty = false, timer = null;
+    window.__ctPrevRun = null;
+    try {
+      var wasRunning = localStorage.getItem(RUN_KEY) === '1';
+      var prev = JSON.parse(localStorage.getItem(LOG_KEY) || 'null');
+      if (wasRunning && prev && prev.lines && prev.lines.length) window.__ctPrevRun = prev;
+      localStorage.setItem(RUN_KEY, '1');
+    } catch (e) {}
+    function flush() {
+      timer = null;
+      if (!dirty) return;
+      dirty = false;
+      try {
+        localStorage.setItem(LOG_KEY, JSON.stringify({
+          savedAt: new Date().toISOString(),
+          build: window.__ctBuildInfo || null,
+          lines: buf.slice(-60)
+        }));
+      } catch (e) {}
+    }
+    window.__ctPersistLine = function(line, important) {
+      buf.push(String(line).slice(0, 220));
+      if (buf.length > 120) buf.splice(0, buf.length - 120);
+      dirty = true;
+      if (important) flush();
+      else if (!timer) timer = setTimeout(flush, 1000);
+    };
+    window.__ctMarkCleanExit = function() {
+      flush();
+      try { localStorage.setItem(RUN_KEY, '0'); } catch (e) {}
+    };
+    // Backgrounding the app normally is a clean stop; coming back re-arms it.
+    document.addEventListener('visibilitychange', function() {
+      try {
+        if (document.hidden) window.__ctMarkCleanExit();
+        else localStorage.setItem(RUN_KEY, '1');
+      } catch (e) {}
+    });
+    window.addEventListener('pagehide', function() { window.__ctMarkCleanExit(); });
+
+    // Last few lines, for showing on screen (e.g. under "Disconnected").
+    window.__ctRecentLines = function(n) { return buf.slice(-(n || 12)); };
+
+    window.__ctShowPrevRunPanel = function() {
+      var prev = window.__ctPrevRun;
+      if (!prev) return;
+      window.__ctPrevRun = null;
+      var panel = document.createElement('div');
+      panel.id = 'ct-crash-panel';
+      panel.style.cssText = 'position:fixed;inset:0;z-index:100000;background:#0b0f17;color:#e8eefc;' +
+        'padding:28px 40px;box-sizing:border-box;font-family:monospace;overflow:hidden;';
+      var b = prev.build || {};
+      var head = document.createElement('div');
+      head.style.cssText = 'font:bold 30px sans-serif;color:#ffcc66;margin-bottom:6px;';
+      head.textContent = 'Chiaki froze or crashed last time \u2014 please take a photo of this screen';
+      var sub = document.createElement('div');
+      sub.style.cssText = 'font:20px sans-serif;color:#9fb3d9;margin-bottom:14px;';
+      sub.textContent = 'v' + (b.version || '?') + ' (' + (b.commit || '?') + ')  \u00b7  saved ' +
+        (prev.savedAt || '?') + '  \u00b7  press OK or Back to continue';
+      var pre = document.createElement('pre');
+      pre.style.cssText = 'margin:0;font-size:19px;line-height:1.3;white-space:pre-wrap;word-break:break-all;';
+      pre.textContent = prev.lines.slice(-34).join('\n');
+      panel.appendChild(head); panel.appendChild(sub); panel.appendChild(pre);
+      document.body.appendChild(panel);
+      function onKey(e) {
+        var c = e.keyCode;
+        if (c === 13 || c === 10009 || c === 27 || c === 8) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          document.removeEventListener('keydown', onKey, true);
+          if (panel.parentNode) panel.parentNode.removeChild(panel);
+        } else {
+          e.stopImmediatePropagation();
+        }
+      }
+      document.addEventListener('keydown', onKey, true);
+    };
+    if (document.readyState === 'loading')
+      document.addEventListener('DOMContentLoaded', window.__ctShowPrevRunPanel);
+    else
+      setTimeout(window.__ctShowPrevRunPanel, 0);
+  })();
+
   window.__ctBootStartedAt = window.__ctSplashShownAt || Date.now();
   window.__ctBuildInfo = window.__ctBuildInfo || { version: 'dev', commit: 'unknown', builtAt: 'unknown' };
   window.__ctModuleStatusQueue = [];
@@ -491,6 +584,10 @@
     if (window.__ctRemoteLog) {
       try { window.__ctRemoteLog(line); } catch (e) {}
     }
+    if (window.__ctPersistLine) {
+      // Markers that bracket likely freeze points are saved immediately.
+      window.__ctPersistLine(line, /\[(mark|ui|error|promise|stack|route)\]/.test(text));
+    }
     var logEl = document.getElementById('ct-debug-log');
     if (logEl) {
       // Only stick to the bottom if already there — otherwise this fights
@@ -511,7 +608,7 @@
   window.__ctReport = function(kind, detail) {
     var text = '[' + kind + '] ' + detail;
     __ctRecord(text);
-    __ctNotifyStatus(text);
+    if (kind !== 'mark') __ctNotifyStatus(text); // trace markers: log only
   };
   window.__ctModuleStatus = function(t) {
     __ctRecord(t);

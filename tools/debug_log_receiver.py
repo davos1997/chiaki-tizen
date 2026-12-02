@@ -63,6 +63,16 @@ def main():
     print(" If nothing arrives, allow Python through your firewall.")
     print("=" * 64, flush=True)
 
+    # Self-test: send a packet to each LAN address. If these show up, the
+    # receiver and firewall are fine and any problem is on the TV/network side.
+    for ip in ips:
+        try:
+            t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            t.sendto(f"[self-test] receiver reachable at {ip}".encode(), (ip, PORT))
+            t.close()
+        except OSError as e:
+            print(f"[self-test] could not send to {ip}: {e}")
+
     with open(path, "a", encoding="utf-8") as f:
         try:
             while True:

@@ -756,6 +756,21 @@ window.ChiakiTizen = {
         ['string', 'number', 'string', 'string', 'number', 'number'])
     };
 
+    // Freeze tracing: record entering/leaving each native call (except the
+    // high-frequency ones) so a call that never returns is visible in the
+    // saved crash log.
+    var QUIET_CALLS = { controllerState: 1, debugLog: 1, debugHeartbeat: 1 };
+    Object.keys(C).forEach(function(name) {
+      if (QUIET_CALLS[name] || typeof C[name] !== 'function') return;
+      var fn = C[name];
+      C[name] = function() {
+        if (window.__ctReport) window.__ctReport('mark', 'call ' + name);
+        var r = fn.apply(null, arguments);
+        if (window.__ctReport) window.__ctReport('mark', 'call ' + name + ' returned');
+        return r;
+      };
+    });
+
     // Expose the transport to the PSN signaling module (fire-and-forget; the
     // results come back as psn* events routed in _onEvent below).
     window.ChiakiTizen.psnTransport = {
@@ -802,8 +817,11 @@ window.ChiakiTizen = {
       case 'discoveryHosts': onDiscoveryHosts(ev.hosts || []); break;
       case 'registFinished': onRegistFinished(ev); break;
       case 'debugLogStatus':
-        setDebugLogStatus(ev.ok ? 'Connected \u2014 check the window on your computer.'
-          : ('Failed: ' + (ev.reason || 'unknown')), !ev.ok);
+        if (ev.ok === null)
+          setDebugLogStatus('Starting (' + (ev.reason || '') + ')\u2026', false);
+        else
+          setDebugLogStatus(ev.ok ? ('Working: ' + (ev.reason || 'sent') + ' \u2014 check your computer.')
+            : ('Failed: ' + (ev.reason || 'unknown')), !ev.ok);
         break;
       case 'autoRegistFinished':
         if (window.ChiakiPSN && window.ChiakiPSN.onTransportEvent)
@@ -880,6 +898,27 @@ window.ChiakiTizen = {
     setModuleStatus(text, failed);
   }
 };
+
+// Freeze tracing: bracket each event handler (except chatty ones). If the UI
+// freezes inside a handler, the saved log ends with its "start" marker.
+(function() {
+  var orig = window.ChiakiTizen._onEvent;
+  var QUIET = { streamStats: 1, log: 1, psnNotification: 1, streamMilestone: 1 };
+  window.ChiakiTizen._onEvent = function(jsonStr) {
+    var m = /"type":"([^"]+)"/.exec(jsonStr || '');
+    var t = m ? m[1] : '?';
+    var trace = !QUIET[t] && window.__ctReport;
+    if (trace) window.__ctReport('mark', 'event ' + t + ' start');
+    try {
+      return orig.call(window.ChiakiTizen, jsonStr);
+    } catch (e) {
+      if (window.__ctReport) window.__ctReport('error', 'event ' + t + ' threw: ' + (e && e.message));
+      throw e;
+    } finally {
+      if (trace) window.__ctReport('mark', 'event ' + t + ' end');
+    }
+  };
+})();
 
 if (window.__ctModuleStatusQueue) {
   window.__ctModuleStatusQueue.forEach(function(t) { window.ChiakiTizen._onModuleStatus(t); });
@@ -1039,6 +1078,7 @@ function show(screenId) {
   });
   document.getElementById('screen-' + screenId).classList.add('active');
   state.screen = screenId;
+  clearOverlayLog();
   var first = document.querySelector('#screen-' + screenId + ' [data-nav], #screen-' + screenId + ' .console-card');
   if (first) first.focus();
 }
@@ -2679,7 +2719,28 @@ function onStreamQuit(ev) {
   overlay.classList.add('error');
   document.getElementById('stream-status').textContent =
     'Disconnected: ' + friendlyQuitReason(ev.reason) + ' \u2014 press Back to return';
+  showRecentLogOnOverlay();
   setTimeout(leaveDeadStream, 2500);
+}
+
+// Show the last log lines under the overlay text (large enough to photograph),
+// so if the app freezes here the lead-up is already on screen.
+function showRecentLogOnOverlay() {
+  var ov = document.getElementById('stream-overlay');
+  if (!ov || !window.__ctRecentLines) return;
+  var pre = document.getElementById('stream-overlay-log');
+  if (!pre) {
+    pre = document.createElement('pre');
+    pre.id = 'stream-overlay-log';
+    pre.style.cssText = 'margin:18px auto 0;max-width:92vw;text-align:left;font:18px/1.3 monospace;' +
+      'color:#cfd8ea;white-space:pre-wrap;word-break:break-all;';
+    ov.appendChild(pre);
+  }
+  pre.textContent = window.__ctRecentLines(14).join('\n');
+}
+function clearOverlayLog() {
+  var pre = document.getElementById('stream-overlay-log');
+  if (pre && pre.parentNode) pre.parentNode.removeChild(pre);
 }
 
 // Console went to rest mode / closed the stream: chiaki's wording is technical.
@@ -2691,6 +2752,7 @@ function friendlyQuitReason(reason) {
 
 // Return to the console list from a stream screen whose session is over.
 function leaveDeadStream() {
+  clearOverlayLog();
   if (window.__ctReport) window.__ctReport('ui', 'leaveDeadStream streaming=' + state.streaming + ' screen=' + state.screen);
   if (state.streaming || state.screen !== 'stream') return;
   if (state.pendingConnectTimer) {
@@ -3083,7 +3145,10 @@ document.addEventListener('keydown', function(e) {
       e.preventDefault();
       if (state.screen === 'regist' || state.screen === 'settings') show('consoles');
       else if (window.tizen && tizen.application)
+      {
+        if (window.__ctMarkCleanExit) window.__ctMarkCleanExit();
         tizen.application.getCurrentApplication().exit();
+      }
       break;
   }
 });

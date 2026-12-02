@@ -310,7 +310,9 @@ std::deque<std::string> queue;
 std::atomic<bool> enabled{false};
 std::atomic<bool> thread_running{false};
 struct sockaddr_in addr;
-int fd = -1;
+std::atomic<unsigned> addr_gen{0}; // bumped when the target changes
+int fd = -1;                       // owned by SenderThread only
+void ReportStatus(bool ok, const std::string &reason);
 std::atomic<long long> main_heartbeat_ms{0};
 std::atomic<unsigned> seq{0};
 const auto t0 = std::chrono::steady_clock::now();
@@ -337,19 +339,50 @@ void Push(const char *src, const std::string &line)
 
 void SenderThread()
 {
+	// The socket is created, connected and used on this thread only: Tizen's
+	// socket extension may not allow a socket to be used from a different
+	// thread than the one that created it.
 	long long last_hb = 0;
+	unsigned seen_gen = 0;
+	unsigned sent_ok = 0, send_errors = 0;
+	bool reported_first = false;
 	for(;;)
 	{
 		std::deque<std::string> batch;
+		struct sockaddr_in to;
 		{
 			std::unique_lock<std::mutex> lock(mtx);
 			cv.wait_for(lock, std::chrono::milliseconds(500), []() { return !queue.empty(); });
 			batch.swap(queue);
+			to = addr;
+		}
+		if(!enabled.load())
+			continue;
+		unsigned gen = addr_gen.load();
+		if(gen != seen_gen || fd < 0)
+		{
+			seen_gen = gen;
+			if(fd >= 0)
+				close(fd);
+			fd = socket(AF_INET, SOCK_DGRAM, 0);
+			if(fd < 0)
+			{
+				ReportStatus(false, std::string("socket: ") + strerror(errno));
+				enabled = false;
+				continue;
+			}
+			if(connect(fd, reinterpret_cast<struct sockaddr *>(&to), sizeof(to)) != 0)
+			{
+				ReportStatus(false, std::string("connect: ") + strerror(errno));
+				close(fd);
+				fd = -1;
+				enabled = false;
+				continue;
+			}
+			sent_ok = send_errors = 0;
+			reported_first = false;
 		}
 		int sock = fd;
-		struct sockaddr_in to = addr;
-		if(!enabled.load() || sock < 0)
-			continue;
 		long long now = NowMs();
 		if(now - last_hb >= 2000)
 		{
@@ -364,11 +397,44 @@ void SenderThread()
 		for(auto &l : batch)
 		{
 			size_t n = l.size() > 1400 ? 1400 : l.size();
-			sendto(sock, l.data(), n, 0, reinterpret_cast<struct sockaddr *>(&to), sizeof(to));
+			ssize_t r = send(sock, l.data(), n, 0);
+			if(r < 0)
+			{
+				int err = errno;
+				if(++send_errors == 1 || (send_errors % 200) == 0)
+					ReportStatus(false, std::string("send failed: ") + strerror(err) +
+						" (" + std::to_string(send_errors) + " errors)");
+			}
+			else
+				sent_ok++;
+		}
+		if(!reported_first && sent_ok > 0)
+		{
+			reported_first = true;
+			ReportStatus(true, "sent " + std::to_string(sent_ok) + " lines");
 		}
 	}
 }
 } // namespace rlog
+
+void rlog::ReportStatus(bool ok, const std::string &reason)
+{
+	std::string r;
+	for(char c : reason)
+		if(c != '"' && c != '\\')
+			r += c;
+	// Asynchronous hand-off with a heap copy (freed by JS), so a frozen UI
+	// thread can never block the log sender.
+	std::string json = std::string("{\"type\":\"debugLogStatus\",\"ok\":") +
+		(ok ? "true" : "false") + ",\"reason\":\"" + r + "\"}";
+	char *heap = strdup(json.c_str());
+	MAIN_THREAD_ASYNC_EM_ASM({
+		var s = UTF8ToString($0);
+		_free($0);
+		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
+			window.ChiakiTizen._onEvent(s);
+	}, heap);
+}
 
 #define CT_RLOG(...) do { \
 	if(rlog::enabled.load()) { \
@@ -1123,20 +1189,16 @@ CT_EXPORT void ct_debug_log_target(const char *ip, int port)
 			EmitEvent("debugLogStatus", "\"ok\":false,\"reason\":\"bad IP address\"");
 			return;
 		}
-		if(rlog::fd < 0)
-			rlog::fd = socket(AF_INET, SOCK_DGRAM, 0);
-		if(rlog::fd < 0)
 		{
-			rlog::enabled = false;
-			EmitEvent("debugLogStatus", std::string("\"ok\":false,\"reason\":\"socket: ") + strerror(errno) + "\"");
-			return;
+			std::lock_guard<std::mutex> lock(rlog::mtx);
+			rlog::addr = a;
 		}
-		rlog::addr = a;
+		rlog::addr_gen++;
 		rlog::enabled = true;
 		if(!rlog::thread_running.exchange(true))
 			std::thread(rlog::SenderThread).detach();
 		rlog::Push("native", "network debug log connected to " + target + ":" + std::to_string(port));
-		EmitEvent("debugLogStatus", "\"ok\":true");
+		EmitEvent("debugLogStatus", "\"ok\":null,\"reason\":\"sending to " + target + "\"");
 	});
 }
 

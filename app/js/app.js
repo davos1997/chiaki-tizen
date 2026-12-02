@@ -1136,11 +1136,14 @@ function setStreamOverlay(mode, status, hint, consoleName) {
   if (hintEl) hintEl.textContent = hint || '';
   var nameEl = document.getElementById('stream-console-name');
   if (nameEl && consoleName !== undefined) nameEl.textContent = consoleName || '';
+  var typeEl = document.getElementById('stream-console-type');
+  if (typeEl && consoleName !== undefined) typeEl.textContent = state.overlayConsoleType || '';
   if (mode !== 'error') clearOverlayLog();
 }
 
 // Friendly name for a saved console entry (nickname / discovered name / type).
 function streamConsoleName(entry) {
+  state.overlayConsoleType = entry ? (entry.ps5 ? 'PS5' : 'PS4') : '';
   if (!entry) return '';
   var d = state.discovered[entry.host];
   try { return consoleDisplayName(entry.host, d, [entry]) || ''; }
@@ -1156,10 +1159,21 @@ function resetStreamVideo() {
   if (!old || !old.parentNode) return;
   if (window.__ctReport) window.__ctReport('ui', 'resetStreamVideo');
   try { old.pause(); } catch (e) {}
-  // Detach the stream source (releases the hardware video layer). The element
-  // itself is kept: the native player is reused across sessions and stays
-  // bound to this exact element, so it must never be replaced.
+  // Detach the stream source (releases the hardware video layer)...
   try { old.removeAttribute('src'); old.load(); } catch (e) {}
+  // ...and swap in a brand-new element, so the next stream starts exactly like
+  // a fresh app launch. Reusing the reset element left the next stream black
+  // even though it decoded and reported "playing". Safe now: every stream
+  // creates its own player bound to whatever element exists at that moment,
+  // and old players are retired (never touched or destroyed).
+  var fresh = document.createElement('video');
+  fresh.id = 'stream-video';
+  fresh.autoplay = true;
+  for (var i = 0; i < old.attributes.length; i++) {
+    var a = old.attributes[i];
+    if (a.name !== 'src' && a.name !== 'id') fresh.setAttribute(a.name, a.value);
+  }
+  old.parentNode.replaceChild(fresh, old);
 }
 
 function show(screenId) {
@@ -3162,8 +3176,10 @@ function startUiGamepadNav() {
     { key: KEY.DOWN,  test: function(gp) { return btn(gp, 13) || (gp.axes[1] || 0) > 0.6; } },
     { key: KEY.LEFT,  test: function(gp) { return btn(gp, 14) || (gp.axes[0] || 0) < -0.6; } },
     { key: KEY.RIGHT, test: function(gp) { return btn(gp, 15) || (gp.axes[0] || 0) > 0.6; } },
-    { key: KEY.ENTER, test: function(gp) { return btn(gp, 0); }, noRepeat: true },
-    { key: KEY.BACK,  test: function(gp) { return btn(gp, 1); }, noRepeat: true }
+    { key: KEY.ENTER,  test: function(gp) { return btn(gp, 0); }, noRepeat: true }, // Cross
+    { key: KEY.BACK,   test: function(gp) { return btn(gp, 1); }, noRepeat: true }, // Circle
+    { key: KEY.YELLOW, test: function(gp) { return btn(gp, 2); }, noRepeat: true }, // Square = pair
+    { key: KEY.GREEN,  test: function(gp) { return btn(gp, 3); }, noRepeat: true }  // Triangle = wake
   ];
   function btn(gp, i) { return !!(gp.buttons[i] && gp.buttons[i].pressed); }
   function press(code) {
@@ -3172,10 +3188,26 @@ function startUiGamepadNav() {
       if (code === KEY.ENTER || code === KEY.BACK) panel.parentNode.removeChild(panel);
       return;
     }
-    try {
-      handleAppKey({ keyCode: code, preventDefault: function() {}, stopPropagation: function() {},
-        target: document.activeElement, synthetic: true });
-    } catch (e) {}
+    var ev = { keyCode: code, defaultPrevented: false, target: document.activeElement, synthetic: true,
+      preventDefault: function() { this.defaultPrevented = true; }, stopPropagation: function() {} };
+    try { handleAppKey(ev); } catch (e) {}
+    // A real Enter key also triggers the browser's default action (clicking
+    // the focused button/link/checkbox, opening the keyboard for a text
+    // field) when the app doesn't handle it itself. Do the same for Cross.
+    if (code === KEY.ENTER && !ev.defaultPrevented) {
+      var el = document.activeElement;
+      if (el && el !== document.body) {
+        var tag = el.tagName;
+        if (tag === 'INPUT' && /^(text|search|password|number|email|tel|url|)$/i.test(el.type || '')) {
+          el.focus();
+          try { el.click(); } catch (e2) {}
+        } else if (tag === 'SELECT') {
+          el.focus();
+        } else if (typeof el.click === 'function') {
+          el.click();
+        }
+      }
+    }
   }
   function poll() {
     requestAnimationFrame(poll);

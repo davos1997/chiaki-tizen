@@ -429,28 +429,46 @@
   <!-- EMSS renders onto this element in kMediaElement mode -->
   <video id="stream-video" autoplay></video>
   <div id="stream-overlay" class="stream-overlay loading">
-    <!-- Themed connect/disconnect screen: deep-blue ambient light, drifting
-         particles and a pulsing ring. Original artwork - no Sony logos or
-         controller symbols. -->
+    <!-- PlayStation-inspired connect/disconnect screen. Original artwork:
+         no Sony logos or controller symbols. -->
     <div class="ps-bg" aria-hidden="true">
       <div class="ps-light l1"></div>
       <div class="ps-light l2"></div>
       <div class="ps-light l3"></div>
-      <div class="ps-wave"></div>
+      <svg class="ps-ribbons" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="psRib1" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#2f7bff" stop-opacity="0"/>
+            <stop offset="0.35" stop-color="#5fa2ff" stop-opacity="0.55"/>
+            <stop offset="0.65" stop-color="#a9d2ff" stop-opacity="0.7"/>
+            <stop offset="1" stop-color="#2f7bff" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="psRib2" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#0050d8" stop-opacity="0"/>
+            <stop offset="0.5" stop-color="#3d8bff" stop-opacity="0.45"/>
+            <stop offset="1" stop-color="#0050d8" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <g class="rib r1"><path d="M-200 700 C 300 560, 700 860, 1100 700 S 1800 560, 2200 690" fill="none" stroke="url(#psRib1)" stroke-width="3"/>
+          <path d="M-200 716 C 300 580, 700 880, 1100 718 S 1800 580, 2200 708" fill="none" stroke="url(#psRib1)" stroke-width="1.5" opacity="0.6"/></g>
+        <g class="rib r2"><path d="M-200 780 C 400 900, 800 640, 1200 790 S 1900 900, 2200 760" fill="none" stroke="url(#psRib2)" stroke-width="2"/>
+          <path d="M-200 800 C 400 920, 800 660, 1200 810 S 1900 920, 2200 780" fill="none" stroke="url(#psRib2)" stroke-width="1" opacity="0.7"/></g>
+        <g class="rib r3"><path d="M-200 640 C 500 720, 900 560, 1300 650 S 1900 720, 2200 620" fill="none" stroke="url(#psRib2)" stroke-width="1.2" opacity="0.8"/></g>
+      </svg>
       <div class="ps-particles">
-        <span></span><span></span><span></span><span></span><span></span><span></span>
-        <span></span><span></span><span></span><span></span><span></span><span></span>
-        <span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
       </div>
     </div>
     <div class="ps-center">
       <div class="ps-ring" aria-hidden="true"><i></i><i></i><b></b></div>
-      <p id="stream-console-name" class="ps-console"></p>
+      <p class="ps-kicker">REMOTE PLAY</p>
+      <p class="ps-console-line"><span id="stream-console-type" class="ps-chip"></span><span id="stream-console-name" class="ps-console"></span></p>
       <p id="stream-status">Connecting&hellip;</p>
       <div class="ps-progress" aria-hidden="true"><span></span></div>
-      <p id="stream-hint" class="ps-hint">Press Back to cancel</p>
     </div>
+    <p id="stream-hint" class="ps-hint">Press Back to cancel</p>
   </div>
+
   <div id="bitrate-overlay" class="bitrate-overlay hidden" aria-label="Bitrate overlay">
     <span id="bitrate-overlay-value">Bitrate: waiting</span>
     <span id="bitrate-overlay-meta">--</span>

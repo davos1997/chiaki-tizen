@@ -1855,7 +1855,10 @@ function submitAutoRegist() {
 
 function onRegistFinished(ev) {
   var status = document.getElementById('regist-status');
-  C.registStop();
+  // This handler runs while chiaki's pairing thread is blocked waiting for it
+  // to return. Free the pairing object on the next tick (after the thread
+  // has been released) rather than from inside the callback.
+  setTimeout(function() { if (C) C.registStop(); }, 0);
   if (ev.success) {
     upsertConsole({
       host: state.registTargetHost,
@@ -1869,8 +1872,12 @@ function onRegistFinished(ev) {
     });
     status.textContent = 'Paired with ' + (ev.serverNickname || 'console') + '.';
     status.className = 'status ok';
-    restartDiscovery(); // start polling the newly-paired console's status
-    setTimeout(function() { show('consoles'); renderConsoleList(); }, 1200);
+    // Restart discovery only once pairing has fully wound down, so its
+    // sockets aren't being torn down and recreated at the same moment.
+    setTimeout(function() {
+      if (state.screen === 'regist') { show('consoles'); renderConsoleList(); }
+      restartDiscovery(); // start polling the newly-paired console's status
+    }, 1500);
   } else {
     status.textContent = ev.error ? ('Pairing failed: ' + ev.error)
       : 'Pairing failed. Check the code and that Remote Play is enabled.';
@@ -1882,7 +1889,7 @@ function onAutoRegistFinished(ev) {
   if (!state.autoRegistActive && !(ev && ev.success)) return;
   var status = document.getElementById('regist-status');
   state.autoRegistActive = false;
-  if (C) C.sessionStop();
+  setTimeout(function() { if (C) C.sessionStop(); }, 0);
   if (ev.success) {
     upsertConsole({
       host: state.registTargetHost,
@@ -1897,8 +1904,10 @@ function onAutoRegistFinished(ev) {
     });
     status.textContent = 'Paired automatically with ' + (ev.serverNickname || 'console') + '.';
     status.className = 'status ok';
-    restartDiscovery();
-    setTimeout(function() { show('consoles'); renderConsoleList(); }, 1200);
+    setTimeout(function() {
+      if (state.screen === 'regist') { show('consoles'); renderConsoleList(); }
+      restartDiscovery();
+    }, 1500);
   } else {
     status.textContent = 'Automatic pairing failed: ' +
       (ev.error || 'check PSN sign-in and Remote Play settings.');
@@ -2562,7 +2571,8 @@ function stopStream() {
     state.pendingConnectTimer = null;
     if (!state.streaming) { show('consoles'); renderConsoleList(); return; }
   }
-  if (!state.streaming) return;
+  // Session already over (disconnected / failed to start): Back just leaves.
+  if (!state.streaming) { leaveDeadStream(); return; }
   var wasRemote = state.currentIsRemote;
   state.streaming = false;
   if (wasRemote && window.ChiakiTizen && window.ChiakiTizen.psnTransport)
@@ -2609,12 +2619,26 @@ function onStreamQuit(ev) {
   overlay.classList.remove('hidden');
   overlay.classList.add('error');
   document.getElementById('stream-status').textContent =
-    'Disconnected: ' + (ev.reason || 'unknown');
-  setTimeout(function() {
-    if (state.streaming || state.screen !== 'stream') return;
-    show('consoles');
-    renderConsoleList();
-  }, 2000);
+    'Disconnected: ' + friendlyQuitReason(ev.reason) + ' \u2014 press Back to return';
+  setTimeout(leaveDeadStream, 2500);
+}
+
+// Console went to rest mode / closed the stream: chiaki's wording is technical.
+function friendlyQuitReason(reason) {
+  if (!reason) return 'unknown';
+  if (/Remote has disconnected/i.test(reason)) return 'the console ended the session';
+  return reason;
+}
+
+// Return to the console list from a stream screen whose session is over.
+function leaveDeadStream() {
+  if (state.streaming || state.screen !== 'stream') return;
+  if (state.pendingConnectTimer) {
+    clearTimeout(state.pendingConnectTimer);
+    state.pendingConnectTimer = null;
+  }
+  show('consoles');
+  renderConsoleList();
 }
 
 function onLoginPinRequest(ev) {

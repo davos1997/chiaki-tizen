@@ -28,6 +28,7 @@
 #include <memory>
 #include <functional>
 #include <thread>
+#include <mutex>
 #include <vector>
 #include <chrono>
 
@@ -190,6 +191,13 @@ struct BridgeState
 	bool opus_decoder_active = false;
 	std::unique_ptr<chiaki_tizen::EmssPlayer> player;
 	ChiakiControllerState controller_state;
+	// Latest controller state from JS, handed to the worker. The browser main
+	// thread must never call into chiaki directly: doing so raced with session
+	// teardown (use-after-fini of the session's mutexes) and could freeze the
+	// UI when the console disconnected.
+	std::mutex pending_controller_mutex;
+	ChiakiControllerState pending_controller;
+	std::atomic<bool> controller_flush_queued{false};
 
 	// discovery
 	ChiakiDiscoveryService discovery;
@@ -709,6 +717,7 @@ CT_EXPORT int ct_init()
 	CT_CHECKPOINT("chiaki_log_init done");
 	CT_CHECKPOINT("controller_state_set_idle begin");
 	chiaki_controller_state_set_idle(&g_state->controller_state);
+	chiaki_controller_state_set_idle(&g_state->pending_controller);
 	CT_CHECKPOINT("controller_state_set_idle done");
 	CT_CHECKPOINT("chiaki_lib_init begin");
 	ChiakiErrorCode err = chiaki_lib_init();
@@ -980,6 +989,13 @@ void TeardownSession()
 	if(!g_state || !g_state->session_active)
 		return;
 	g_state->session_stopping = true;
+	// Stop the player first so no more frames are pushed while the session
+	// winds down. The EMSS source closes asynchronously, so the (stopped)
+	// player object is kept alive here and only destroyed when the next
+	// session starts — destroying it immediately after Close() could hang
+	// or crash the TV's media pipeline.
+	if(g_state->player)
+		g_state->player->Stop();
 	chiaki_session_stop(&g_state->session);
 	chiaki_session_join(&g_state->session);
 	if(g_state->opus_decoder_active)
@@ -988,11 +1004,6 @@ void TeardownSession()
 		g_state->opus_decoder_active = false;
 	}
 	chiaki_session_fini(&g_state->session);
-	if(g_state->player)
-	{
-		g_state->player->Stop();
-		g_state->player.reset();
-	}
 	g_state->session_active = false;
 	g_state->session_stopping = false;
 }
@@ -1645,17 +1656,38 @@ CT_EXPORT void ct_session_set_login_pin(const char *pin)
 CT_EXPORT void ct_controller_state(uint32_t buttons,
 	int l2, int r2, int left_x, int left_y, int right_x, int right_y)
 {
-	if(!g_state || !g_state->session_active)
+	// Called from the browser main thread at ~60 Hz. Only record the latest
+	// state here; the worker applies it. At most one flush is queued at a
+	// time, so a busy worker (e.g. during teardown) can't be flooded.
+	if(!g_state)
 		return;
-	ChiakiControllerState &s = g_state->controller_state;
-	s.buttons = buttons;
-	s.l2_state = static_cast<uint8_t>(l2);
-	s.r2_state = static_cast<uint8_t>(r2);
-	s.left_x = static_cast<int16_t>(left_x);
-	s.left_y = static_cast<int16_t>(left_y);
-	s.right_x = static_cast<int16_t>(right_x);
-	s.right_y = static_cast<int16_t>(right_y);
-	chiaki_session_set_controller_state(&g_state->session, &s);
+	{
+		std::lock_guard<std::mutex> lock(g_state->pending_controller_mutex);
+		ChiakiControllerState &s = g_state->pending_controller;
+		s.buttons = buttons;
+		s.l2_state = static_cast<uint8_t>(l2);
+		s.r2_state = static_cast<uint8_t>(r2);
+		s.left_x = static_cast<int16_t>(left_x);
+		s.left_y = static_cast<int16_t>(left_y);
+		s.right_x = static_cast<int16_t>(right_x);
+		s.right_y = static_cast<int16_t>(right_y);
+	}
+	if(g_state->controller_flush_queued.exchange(true))
+		return;
+	DispatchToWorker([]() {
+		if(!g_state)
+			return;
+		g_state->controller_flush_queued = false;
+		ChiakiControllerState s;
+		{
+			std::lock_guard<std::mutex> lock(g_state->pending_controller_mutex);
+			s = g_state->pending_controller;
+		}
+		if(!g_state->session_active || g_state->session_stopping.load())
+			return;
+		g_state->controller_state = s;
+		chiaki_session_set_controller_state(&g_state->session, &g_state->controller_state);
+	});
 }
 
 // --- Entry point --------------------------------------------------------------

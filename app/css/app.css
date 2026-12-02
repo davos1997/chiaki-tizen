@@ -750,3 +750,20 @@ h2 { font-size: 52px; font-weight: 300; margin-bottom: 16px; letter-spacing: 0.0
   transform: scale(1.03);
 }
 .hud-hint { margin-top: 20px; font-size: 20px; color: var(--text-faint); }
+
+/* Network debug log target (Settings, bottom-right) */
+.debug-log-target {
+  position: absolute;
+  right: 120px;
+  bottom: 42px;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 8px 16px;
+  max-width: 760px;
+}
+.debug-log-target label { margin: 0; }
+.debug-log-target .status { flex-basis: 100%; text-align: right; margin: 0; min-height: 0; }
+.settings-panel.psn-page > .debug-log-target { display: none; }

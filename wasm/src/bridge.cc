@@ -29,6 +29,9 @@
 #include <functional>
 #include <thread>
 #include <mutex>
+#include <deque>
+#include <algorithm>
+#include <condition_variable>
 #include <vector>
 #include <chrono>
 
@@ -105,8 +108,36 @@ namespace
 // Event channel to JS
 // ---------------------------------------------------------------------------
 
+namespace rlog {
+extern std::atomic<bool> enabled;
+void Push(const char *src, const std::string &line);
+}
+
+// Short event name from {"type":"xyz",...} for the network debug log.
+static std::string EventTypeOf(const std::string &json)
+{
+	size_t a = json.find("\"type\":\"");
+	if(a == std::string::npos)
+		return "?";
+	a += 8;
+	size_t b = json.find('"', a);
+	return json.substr(a, b == std::string::npos ? 32 : std::min<size_t>(b - a, 32));
+}
+
 void EmitJson(const std::string &json)
 {
+	// Log the hand-off to the UI thread and its return: if the UI thread is
+	// frozen, the last "-> JS" without a matching "<- JS" shows where.
+	std::string ev_type;
+	bool trace = rlog::enabled.load();
+	if(trace)
+	{
+		ev_type = EventTypeOf(json);
+		if(ev_type == "streamStats" || ev_type == "log")
+			trace = false;
+		else
+			rlog::Push("emit", "-> JS " + ev_type);
+	}
 #ifdef __EMSCRIPTEN__
 	// Was MAIN_THREAD_ASYNC_EM_ASM, which queues the JS callback and returns
 	// immediately without waiting for the main thread to run it. json.c_str()
@@ -126,6 +157,8 @@ void EmitJson(const std::string &json)
 		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
 			window.ChiakiTizen._onEvent(UTF8ToString($0));
 	}, json.c_str());
+	if(trace)
+		rlog::Push("emit", "<- JS " + ev_type + " returned");
 #else
 	std::fprintf(stderr, "[event] %s\n", json.c_str());
 #endif
@@ -261,8 +294,95 @@ void DispatchToWorker(std::function<void()> fn)
 	CT_DISPATCH_TO_WORKER(ClosureTrampoline, new std::function<void()>(std::move(fn)));
 }
 
+// ---------------------------------------------------------------------------
+// Network debug log ("Debug log to computer" in Settings).
+//
+// Sends every log line as a UDP datagram to a receiver on the user's computer
+// (tools/debug_log_receiver.py). Lines are queued and sent by a dedicated
+// native thread, so logging keeps working even if the browser main thread is
+// frozen — which is exactly when the on-TV log can't be read. A heartbeat
+// line reports how long ago the main (UI) thread last checked in.
+// ---------------------------------------------------------------------------
+namespace rlog {
+std::mutex mtx;
+std::condition_variable cv;
+std::deque<std::string> queue;
+std::atomic<bool> enabled{false};
+std::atomic<bool> thread_running{false};
+struct sockaddr_in addr;
+int fd = -1;
+std::atomic<long long> main_heartbeat_ms{0};
+std::atomic<unsigned> seq{0};
+const auto t0 = std::chrono::steady_clock::now();
+
+long long NowMs()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t0).count();
+}
+
+void Push(const char *src, const std::string &line)
+{
+	if(!enabled.load())
+		return;
+	char prefix[64];
+	std::snprintf(prefix, sizeof(prefix), "%06u +%lldms [%s] ",
+		seq.fetch_add(1) , NowMs(), src);
+	std::lock_guard<std::mutex> lock(mtx);
+	queue.push_back(std::string(prefix) + line);
+	if(queue.size() > 4000)
+		queue.pop_front();
+	cv.notify_one();
+}
+
+void SenderThread()
+{
+	long long last_hb = 0;
+	for(;;)
+	{
+		std::deque<std::string> batch;
+		{
+			std::unique_lock<std::mutex> lock(mtx);
+			cv.wait_for(lock, std::chrono::milliseconds(500), []() { return !queue.empty(); });
+			batch.swap(queue);
+		}
+		int sock = fd;
+		struct sockaddr_in to = addr;
+		if(!enabled.load() || sock < 0)
+			continue;
+		long long now = NowMs();
+		if(now - last_hb >= 2000)
+		{
+			last_hb = now;
+			long long hb = main_heartbeat_ms.load();
+			char line[160];
+			std::snprintf(line, sizeof(line),
+				"%06u +%lldms [heartbeat] worker alive; UI thread last seen %lldms ago",
+				seq.fetch_add(1), now, hb ? now - hb : -1);
+			batch.push_back(line);
+		}
+		for(auto &l : batch)
+		{
+			size_t n = l.size() > 1400 ? 1400 : l.size();
+			sendto(sock, l.data(), n, 0, reinterpret_cast<struct sockaddr *>(&to), sizeof(to));
+		}
+	}
+}
+} // namespace rlog
+
+#define CT_RLOG(...) do { \
+	if(rlog::enabled.load()) { \
+		char _rl[512]; std::snprintf(_rl, sizeof(_rl), __VA_ARGS__); \
+		rlog::Push("native", _rl); \
+	} } while(0)
+
 void LogCb(ChiakiLogLevel level, const char *msg, void *user)
 {
+	if(msg && rlog::enabled.load())
+	{
+		char lvl[2] = { chiaki_log_level_char(level), 0 };
+		rlog::Push(lvl[0] == 'V' ? "chiaki:V" : (std::string("chiaki:") + lvl).c_str(), msg);
+	}
 	(void)user;
 	// The Takion reliable-UDP layer can emit these every 100-200ms per
 	// packet while the stream is running. On TV the debug HUD is tiny and
@@ -667,6 +787,7 @@ void RegistCb(ChiakiRegistEvent *event, void *user)
 	// from ct_regist_start()'s caller — confirms whether that thread ever
 	// gets anywhere at all. Remove once diagnosed.
 	CT_CHECKPOINT("RegistCb fired");
+	CT_RLOG("RegistCb event type=%d", (int)event->type);
 	auto *state = static_cast<BridgeState *>(user);
 	switch(event->type)
 	{
@@ -857,8 +978,10 @@ CT_EXPORT void ct_discovery_stop()
 	DispatchToWorker([]() {
 		if(!g_state || !g_state->discovery_active)
 			return;
+		CT_RLOG("discovery_stop: fini (joins discovery thread)");
 		chiaki_discovery_service_fini(&g_state->discovery);
 		g_state->discovery_active = false;
+		CT_RLOG("discovery_stop: done");
 	});
 }
 
@@ -968,10 +1091,67 @@ CT_EXPORT void ct_regist_stop()
 	DispatchToWorker([]() {
 		if(!g_state || !g_state->regist_active)
 			return;
+		CT_RLOG("regist_stop: chiaki_regist_stop");
 		chiaki_regist_stop(&g_state->regist);
+		CT_RLOG("regist_stop: chiaki_regist_fini (joins regist thread)");
 		chiaki_regist_fini(&g_state->regist);
 		g_state->regist_active = false;
+		CT_RLOG("regist_stop: done");
 	});
+}
+
+// --- Network debug log --------------------------------------------------------
+
+// Point the network debug log at ip:port (empty ip = off). Socket work runs on
+// the worker/sender thread — never the browser main thread.
+CT_EXPORT void ct_debug_log_target(const char *ip, int port)
+{
+	std::string target = ip ? ip : "";
+	DispatchToWorker([target, port]() {
+		if(target.empty() || port <= 0)
+		{
+			rlog::enabled = false;
+			return;
+		}
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_port = htons((uint16_t)port);
+		if(inet_pton(AF_INET, target.c_str(), &a.sin_addr) != 1)
+		{
+			rlog::enabled = false;
+			EmitEvent("debugLogStatus", "\"ok\":false,\"reason\":\"bad IP address\"");
+			return;
+		}
+		if(rlog::fd < 0)
+			rlog::fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if(rlog::fd < 0)
+		{
+			rlog::enabled = false;
+			EmitEvent("debugLogStatus", std::string("\"ok\":false,\"reason\":\"socket: ") + strerror(errno) + "\"");
+			return;
+		}
+		rlog::addr = a;
+		rlog::enabled = true;
+		if(!rlog::thread_running.exchange(true))
+			std::thread(rlog::SenderThread).detach();
+		rlog::Push("native", "network debug log connected to " + target + ":" + std::to_string(port));
+		EmitEvent("debugLogStatus", "\"ok\":true");
+	});
+}
+
+// Called from the UI thread: queue one JS-side log line (no socket work here).
+CT_EXPORT void ct_debug_log(const char *line)
+{
+	if(line && rlog::enabled.load())
+		rlog::Push("js", line);
+}
+
+// Called from the UI thread ~2x/second so the heartbeat can show whether the
+// UI thread is still running.
+CT_EXPORT void ct_debug_heartbeat()
+{
+	rlog::main_heartbeat_ms = rlog::NowMs();
 }
 
 // --- Streaming session -------------------------------------------------------
@@ -988,6 +1168,7 @@ void TeardownSession()
 {
 	if(!g_state || !g_state->session_active)
 		return;
+	CT_RLOG("teardown: begin");
 	g_state->session_stopping = true;
 	// Stop the player first so no more frames are pushed while the session
 	// winds down. The EMSS source closes asynchronously, so the (stopped)
@@ -996,16 +1177,21 @@ void TeardownSession()
 	// or crash the TV's media pipeline.
 	if(g_state->player)
 		g_state->player->Stop();
+	CT_RLOG("teardown: player stopped; chiaki_session_stop");
 	chiaki_session_stop(&g_state->session);
+	CT_RLOG("teardown: chiaki_session_join");
 	chiaki_session_join(&g_state->session);
+	CT_RLOG("teardown: joined");
 	if(g_state->opus_decoder_active)
 	{
 		chiaki_opus_decoder_fini(&g_state->opus_decoder);
 		g_state->opus_decoder_active = false;
 	}
+	CT_RLOG("teardown: chiaki_session_fini");
 	chiaki_session_fini(&g_state->session);
 	g_state->session_active = false;
 	g_state->session_stopping = false;
+	CT_RLOG("teardown: done");
 }
 
 // Dispatched to the worker: chiaki_session_init resolves the host via

@@ -741,6 +741,9 @@ window.ChiakiTizen = {
       controllerState: Module.cwrap('ct_controller_state', null,
         ['number', 'number', 'number', 'number', 'number', 'number', 'number']),
       setPlaybackMode: Module.cwrap('ct_set_playback_mode', null, ['number']),
+      debugLogTarget: Module.cwrap('ct_debug_log_target', null, ['string', 'number']),
+      debugLog: Module.cwrap('ct_debug_log', null, ['string']),
+      debugHeartbeat: Module.cwrap('ct_debug_heartbeat', null, []),
       compatProbe: Module.cwrap('ct_compat_probe', 'number', []),
       // PSN over-the-internet transport (see app/js/psn-signaling.js)
       sessionStartRemote: Module.cwrap('ct_session_start_remote', 'number',
@@ -798,6 +801,10 @@ window.ChiakiTizen = {
       case 'ready': onCoreReady(); break;
       case 'discoveryHosts': onDiscoveryHosts(ev.hosts || []); break;
       case 'registFinished': onRegistFinished(ev); break;
+      case 'debugLogStatus':
+        setDebugLogStatus(ev.ok ? 'Connected \u2014 check the window on your computer.'
+          : ('Failed: ' + (ev.reason || 'unknown')), !ev.ok);
+        break;
       case 'autoRegistFinished':
         if (window.ChiakiPSN && window.ChiakiPSN.onTransportEvent)
           window.ChiakiPSN.onTransportEvent(ev);
@@ -888,6 +895,7 @@ function onCoreReady() {
   state.lastFailureStage = 'none';
   state.lastFailureReason = '';
   setModuleStatus('Chiaki core ready', false);
+  initNetworkDebugLog();
   // Discovery is a UDP broadcast; global 255.255.255.255 is often dropped on
   // TVs/APs, so prefer the TV's subnet-directed broadcast (x.y.z.255). Saved
   // consoles are also pinged directly (unicast) so their status works even if
@@ -937,6 +945,55 @@ function scheduleDiscoveryWatchdog() {
       });
     }, 8000);
   })();
+}
+
+// ---------------------------------------------------------------------------
+// Network debug log: streams every log line to tools/debug_log_receiver.py on
+// the user's computer (UDP port 9999). Sent from a native thread, so it keeps
+// working even if this UI thread freezes.
+// ---------------------------------------------------------------------------
+var DEBUG_LOG_PORT = 9999;
+var DEBUG_LOG_KEY = 'debugLogTarget';
+
+function startNetworkDebugLog(ip) {
+  ip = String(ip || '').trim();
+  if (!C || !C.debugLogTarget) return;
+  if (!ip) {
+    window.__ctRemoteLog = null;
+    C.debugLogTarget('', 0);
+    setDebugLogStatus('Off.', false);
+    return;
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    setDebugLogStatus('Enter your computer\u2019s IP address, e.g. 192.168.1.20', true);
+    return;
+  }
+  C.debugLogTarget(ip, DEBUG_LOG_PORT);
+  window.__ctRemoteLog = function(line) { C.debugLog(String(line).slice(0, 1300)); };
+  // Send what was logged before this point too (boot, discovery, etc.).
+  var backlog = (window.__ctDiagnostics || []).slice(-300);
+  C.debugLog('---- backlog (' + backlog.length + ' lines) ----');
+  backlog.forEach(function(l) { C.debugLog(String(l).slice(0, 1300)); });
+  C.debugLog('---- live ----');
+  if (window.__ctBuildInfo)
+    C.debugLog('build ' + JSON.stringify(window.__ctBuildInfo));
+  C.debugLog('userAgent ' + navigator.userAgent);
+  setDebugLogStatus('Sending to ' + ip + ':' + DEBUG_LOG_PORT + '\u2026', false);
+}
+
+function setDebugLogStatus(text, isErr) {
+  var el = document.getElementById('debug-log-target-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'status ' + (isErr ? 'err' : 'ok');
+}
+
+function initNetworkDebugLog() {
+  setInterval(function() { if (C && C.debugHeartbeat) C.debugHeartbeat(); }, 500);
+  var saved = localStorage.getItem(DEBUG_LOG_KEY) || '';
+  var input = document.getElementById('setting-debug-log-target');
+  if (input) input.value = saved;
+  if (saved) startNetworkDebugLog(saved);
 }
 
 // Re-run discovery after the saved list changes so new consoles get polled
@@ -1854,6 +1911,7 @@ function submitAutoRegist() {
 }
 
 function onRegistFinished(ev) {
+  if (window.__ctReport) window.__ctReport('ui', 'onRegistFinished success=' + !!(ev && ev.success));
   var status = document.getElementById('regist-status');
   // This handler runs while chiaki's pairing thread is blocked waiting for it
   // to return. Free the pairing object on the next tick (after the thread
@@ -2596,6 +2654,7 @@ function onStreamConnected() {
 }
 
 function onStreamQuit(ev) {
+  if (window.__ctReport) window.__ctReport('ui', 'onStreamQuit streaming=' + state.streaming + ' reason=' + (ev && ev.reason));
   // A quit for a session we already stopped ourselves (Back/Return) — the
   // UI has moved on; don't flash "Disconnected" or yank focus away.
   if (!state.streaming) return;
@@ -2632,6 +2691,7 @@ function friendlyQuitReason(reason) {
 
 // Return to the console list from a stream screen whose session is over.
 function leaveDeadStream() {
+  if (window.__ctReport) window.__ctReport('ui', 'leaveDeadStream streaming=' + state.streaming + ' screen=' + state.screen);
   if (state.streaming || state.screen !== 'stream') return;
   if (state.pendingConnectTimer) {
     clearTimeout(state.pendingConnectTimer);
@@ -2895,6 +2955,8 @@ REMOTE_MAP[KEY.PLAY] = BTN.OPTIONS;
 // ---------------------------------------------------------------------------
 document.addEventListener('keydown', function(e) {
   var code = e.keyCode;
+  if (window.__ctRemoteLog && window.__ctReport)
+    window.__ctReport('key', code + ' screen=' + state.screen + ' streaming=' + state.streaming);
 
   if (state.screen === 'stream') {
     var pinDlg = document.getElementById('login-pin-dialog');
@@ -3055,6 +3117,11 @@ document.getElementById('btn-regist-cancel').addEventListener('click', function(
 });
 document.getElementById('btn-settings-save').addEventListener('click', saveSettings);
 document.getElementById('btn-debug-report').addEventListener('click', showDebugReport);
+document.getElementById('btn-debug-log-target').addEventListener('click', function() {
+  var ip = document.getElementById('setting-debug-log-target').value.trim();
+  localStorage.setItem(DEBUG_LOG_KEY, ip);
+  startNetworkDebugLog(ip);
+});
 document.getElementById('btn-reset-data').addEventListener('click', resetSavedData);
 document.getElementById('btn-settings-cancel').addEventListener('click', function() {
   show('consoles');

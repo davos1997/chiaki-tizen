@@ -405,6 +405,14 @@
       </div>
     </div>
 
+    <div class="debug-log-target">
+      <label>Debug log to computer
+        <input id="setting-debug-log-target" class="tv-input" data-nav
+               placeholder="computer IP, e.g. 192.168.1.20 (blank = off)">
+      </label>
+      <button id="btn-debug-log-target" class="tv-btn" data-nav>Start debug log</button>
+      <span id="debug-log-target-status" class="status"></span>
+    </div>
     <div class="actions settings-actions">
       <button id="btn-settings-save" class="tv-btn primary video-settings-only" data-nav>Save</button>
       <button id="btn-debug-report" class="tv-btn" data-nav>Send debug report</button>
@@ -480,6 +488,9 @@
       window.__ctDiagnostics.shift();
     if (window.console && console.log)
       console.log(line);
+    if (window.__ctRemoteLog) {
+      try { window.__ctRemoteLog(line); } catch (e) {}
+    }
     var logEl = document.getElementById('ct-debug-log');
     if (logEl) {
       // Only stick to the bottom if already there — otherwise this fights

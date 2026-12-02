@@ -222,7 +222,13 @@ struct BridgeState
 	std::atomic<bool> session_stopping{false};
 	ChiakiOpusDecoder opus_decoder;
 	bool opus_decoder_active = false;
-	std::unique_ptr<chiaki_tizen::EmssPlayer> player;
+	// Current session's player. Players are NEVER destroyed: on-TV logs
+	// showed that destroying Samsung's EMSS player crashes or freezes the
+	// app whenever it happens (right at disconnect, or at the start of the
+	// next connection). One player per latency mode is created on first use
+	// and reused for every stream (Stop() between sessions, Start() again).
+	chiaki_tizen::EmssPlayer *player = nullptr;
+	chiaki_tizen::EmssPlayer *players[2] = { nullptr, nullptr };
 	ChiakiControllerState controller_state;
 	// Latest controller state from JS, handed to the worker. The browser main
 	// thread must never call into chiaki directly: doing so raced with session
@@ -1235,14 +1241,15 @@ CT_EXPORT void ct_debug_heartbeat()
 namespace
 {
 
-// Worker-thread only. Destroy the EMSS player (if any) and tell the UI the
-// <video> element is free, so it may clear/replace it.
+// Worker-thread only. Stop the current player (it is kept for reuse, never
+// destroyed) and tell the UI it may detach the <video> element's source,
+// which releases the TV's hardware video layer.
 void ReleasePlayer()
 {
 	if(g_state && g_state->player)
 	{
 		g_state->player->Stop();
-		g_state->player.reset();
+		g_state->player = nullptr;
 	}
 	EmitEvent("videoReleased");
 }
@@ -1274,10 +1281,7 @@ void TeardownSession()
 	}
 	CT_RLOG("teardown: chiaki_session_fini");
 	chiaki_session_fini(&g_state->session);
-	// Destroy the player now, while its <video> element is still the one in
-	// the page. Keeping it until the next session (as 0.2.4-0.2.8 did) meant
-	// destroying it after the UI had replaced the element, which crashed the
-	// app on the second connection.
+	// Stop the (persistent) player and let the UI release the video layer.
 	ReleasePlayer();
 	g_state->session_active = false;
 	g_state->session_stopping = false;
@@ -1386,12 +1390,20 @@ void TeardownSession()
 	if(g_state->player)
 	{
 		g_state->player->Stop();
-		g_state->player.reset();
+		g_state->player = nullptr;
 	}
-	g_state->player.reset(new chiaki_tizen::EmssPlayer("stream-video", g_ultra_low_latency.load()));
+	{
+		int mode = g_ultra_low_latency.load() ? 1 : 0;
+		if(!g_state->players[mode])
+			g_state->players[mode] = new chiaki_tizen::EmssPlayer("stream-video", mode == 1);
+		else
+			CT_RLOG("reusing persistent player (mode %d)", mode);
+		g_state->player = g_state->players[mode];
+	}
 	if(!g_state->player->Start(video_cfg, chiaki_tizen::AudioConfig{}))
 	{
-		g_state->player.reset();
+		g_state->player->Stop();
+		g_state->player = nullptr;
 		EmitEvent("quit", "\"reason\":\"video player failed to start\",\"isError\":true");
 		return;
 	}
@@ -1400,7 +1412,8 @@ void TeardownSession()
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(&g_state->log, "session init failed: %s", chiaki_error_string(err));
-		g_state->player.reset();
+		g_state->player->Stop();
+		g_state->player = nullptr;
 		EmitEvent("quit", "\"reason\":\"session init failed\",\"isError\":true");
 		return;
 	}
@@ -1422,7 +1435,8 @@ void TeardownSession()
 		chiaki_opus_decoder_fini(&g_state->opus_decoder);
 		g_state->opus_decoder_active = false;
 		chiaki_session_fini(&g_state->session);
-		g_state->player.reset();
+		g_state->player->Stop();
+		g_state->player = nullptr;
 		EmitEvent("quit", "\"reason\":\"session start failed\",\"isError\":true");
 		return;
 	}

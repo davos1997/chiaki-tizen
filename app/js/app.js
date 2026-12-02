@@ -1120,11 +1120,10 @@ function resetStreamVideo() {
   if (!old || !old.parentNode) return;
   if (window.__ctReport) window.__ctReport('ui', 'resetStreamVideo');
   try { old.pause(); } catch (e) {}
+  // Detach the stream source (releases the hardware video layer). The element
+  // itself is kept: the native player is reused across sessions and stays
+  // bound to this exact element, so it must never be replaced.
   try { old.removeAttribute('src'); old.load(); } catch (e) {}
-  var fresh = document.createElement('video');
-  fresh.id = 'stream-video';
-  fresh.autoplay = true;
-  old.parentNode.replaceChild(fresh, old);
 }
 
 function show(screenId) {

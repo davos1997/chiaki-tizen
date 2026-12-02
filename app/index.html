@@ -496,23 +496,69 @@
     var LOG_KEY = 'ctLastRunLog', RUN_KEY = 'ctRunning';
     var buf = [], dirty = false, timer = null;
     window.__ctPrevRun = null;
+    // localStorage only reaches disk every so often on the TV, so a hard crash
+    // can lose the newest lines. Each record is mirrored to IndexedDB, which
+    // commits every transaction; the newer copy wins at the next launch.
+    var idb = null, idbReady = false, idbPrev = null, idbWasRunning = null;
+    var lsPrev = null, lsWasRunning = false;
     try {
-      var wasRunning = localStorage.getItem(RUN_KEY) === '1';
-      var prev = JSON.parse(localStorage.getItem(LOG_KEY) || 'null');
-      if (wasRunning && prev && prev.lines && prev.lines.length) window.__ctPrevRun = prev;
+      lsWasRunning = localStorage.getItem(RUN_KEY) === '1';
+      lsPrev = JSON.parse(localStorage.getItem(LOG_KEY) || 'null');
       localStorage.setItem(RUN_KEY, '1');
     } catch (e) {}
+    function idbPut(key, value) {
+      if (!idb) return;
+      try { idb.transaction('kv', 'readwrite').objectStore('kv').put(value, key); } catch (e) {}
+    }
+    var idbDone = false, idbWaiters = [];
+    function idbFinished() {
+      if (idbDone) return;
+      idbDone = true;
+      idbWaiters.forEach(function(f) { try { f(); } catch (e) {} });
+      idbWaiters = [];
+    }
+    try {
+      var req = window.indexedDB && indexedDB.open('ctCrashLog', 1);
+      if (req) {
+        req.onupgradeneeded = function() { req.result.createObjectStore('kv'); };
+        req.onsuccess = function() {
+          idb = req.result;
+          try {
+            var st = idb.transaction('kv', 'readonly').objectStore('kv');
+            var g1 = st.get(LOG_KEY), g2 = st.get(RUN_KEY);
+            g2.onsuccess = function() {
+              idbPrev = g1.result || null;
+              idbWasRunning = g2.result === '1';
+              idbReady = true;
+              idbPut(RUN_KEY, '1');
+              if (dirty) flush();
+              idbFinished();
+            };
+            g2.onerror = idbFinished;
+          } catch (e) { idbFinished(); }
+        };
+        req.onerror = idbFinished;
+      } else idbFinished();
+    } catch (e) { idbFinished(); }
+    setTimeout(idbFinished, 800);
+    function pickPrevRun() {
+      var cands = [];
+      if (lsWasRunning && lsPrev && lsPrev.lines && lsPrev.lines.length) cands.push(lsPrev);
+      if (idbWasRunning && idbPrev && idbPrev.lines && idbPrev.lines.length) cands.push(idbPrev);
+      cands.sort(function(a, b) { return String(b.savedAt).localeCompare(String(a.savedAt)); });
+      return cands[0] || null;
+    }
     function flush() {
       timer = null;
       if (!dirty) return;
       dirty = false;
-      try {
-        localStorage.setItem(LOG_KEY, JSON.stringify({
-          savedAt: new Date().toISOString(),
-          build: window.__ctBuildInfo || null,
-          lines: buf.slice(-60)
-        }));
-      } catch (e) {}
+      var rec = {
+        savedAt: new Date().toISOString(),
+        build: window.__ctBuildInfo || null,
+        lines: buf.slice(-60)
+      };
+      try { localStorage.setItem(LOG_KEY, JSON.stringify(rec)); } catch (e) {}
+      if (idbReady) idbPut(LOG_KEY, rec);
     }
     window.__ctPersistLine = function(line, important) {
       buf.push(String(line).slice(0, 220));
@@ -524,12 +570,13 @@
     window.__ctMarkCleanExit = function() {
       flush();
       try { localStorage.setItem(RUN_KEY, '0'); } catch (e) {}
+      if (idbReady) idbPut(RUN_KEY, '0');
     };
     // Backgrounding the app normally is a clean stop; coming back re-arms it.
     document.addEventListener('visibilitychange', function() {
       try {
         if (document.hidden) window.__ctMarkCleanExit();
-        else localStorage.setItem(RUN_KEY, '1');
+        else { localStorage.setItem(RUN_KEY, '1'); if (idbReady) idbPut(RUN_KEY, '1'); }
       } catch (e) {}
     });
     window.addEventListener('pagehide', function() { window.__ctMarkCleanExit(); });
@@ -538,9 +585,11 @@
     window.__ctRecentLines = function(n) { return buf.slice(-(n || 12)); };
 
     window.__ctShowPrevRunPanel = function() {
-      var prev = window.__ctPrevRun;
+      if (!idbDone) { idbWaiters.push(window.__ctShowPrevRunPanel); return; }
+      if (window.__ctPrevRunShown) return;
+      window.__ctPrevRunShown = true;
+      var prev = pickPrevRun();
       if (!prev) return;
-      window.__ctPrevRun = null;
       var panel = document.createElement('div');
       panel.id = 'ct-crash-panel';
       panel.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:100000;background:#0b0f17;color:#e8eefc;' +

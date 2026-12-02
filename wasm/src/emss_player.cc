@@ -151,6 +151,32 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 		ver.has_decoding_mode ? 1 : 0, ver.has_config_validation ? 1 : 0,
 		media_element_.IsValid() ? 1 : 0, source_.IsValid() ? 1 : 0);
 
+	// The player is reused across sessions (it is never destroyed — doing so
+	// crashed the app on Samsung TVs). Depending on what happened since the
+	// last Stop(), the source may still be attached to the <video> element.
+	auto rs = source_.GetReadyState();
+	int ready = rs ? static_cast<int>(*rs) : -1;
+	std::fprintf(stderr, "[emss] start: source ready state %d\n", ready);
+	if(rs && *rs == ElementaryMediaStreamSource::ReadyState::kClosed)
+	{
+		// Still attached and closed: tracks can be (re)added right away.
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			setup_pending_ = false;
+		}
+		std::fprintf(stderr, "[emss] source still attached and closed — setting up directly\n");
+		FinishSetup();
+		return true;
+	}
+	if(rs && *rs != ElementaryMediaStreamSource::ReadyState::kDetached)
+	{
+		// Still open/ending from the previous session: close it; the
+		// OnSourceClosed() that follows finishes setup (setup_pending_).
+		std::fprintf(stderr, "[emss] source still active — closing before setup\n");
+		source_.Close([](samsung::wasm::OperationResult) {});
+		return true;
+	}
+
 	std::fprintf(stderr, "[emss] media element SetSrc begin\n");
 	auto src_result = media_element_.SetSrc(&source_);
 	std::fprintf(stderr, "[emss] media element SetSrc returned op=%d\n",
@@ -193,6 +219,21 @@ void EmssPlayer::FinishSetup()
 		std::fprintf(stderr, "[emss] source ready state before AddTrack: %d (op=%d)\n",
 			state_result ? static_cast<int>(*state_result) : -1,
 			static_cast<int>(state_result.operation_result));
+
+	// Drop the previous session's tracks (the player is reused). Tracks can
+	// only be removed in kClosed, which is where we are now.
+	if(video_track_.IsValid())
+	{
+		auto r = source_.RemoveTrack(video_track_);
+		std::fprintf(stderr, "[emss] removed old video track op=%d\n", static_cast<int>(r.operation_result));
+		video_track_ = samsung::wasm::ElementaryMediaTrack();
+	}
+	if(audio_track_.IsValid())
+	{
+		auto r = source_.RemoveTrack(audio_track_);
+		std::fprintf(stderr, "[emss] removed old audio track op=%d\n", static_cast<int>(r.operation_result));
+		audio_track_ = samsung::wasm::ElementaryMediaTrack();
+	}
 
 	const char *video_mime = VideoMime(video_config);
 	samsung::wasm::ElementaryVideoTrackConfig video_track_config{

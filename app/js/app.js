@@ -752,6 +752,7 @@ window.ChiakiTizen = {
       controllerState: Module.cwrap('ct_controller_state', null,
         ['number', 'number', 'number', 'number', 'number', 'number', 'number']),
       setPlaybackMode: Module.cwrap('ct_set_playback_mode', null, ['number']),
+      releaseVideo: Module.cwrap('ct_release_video', null, []),
       debugLogTarget: Module.cwrap('ct_debug_log_target', null, ['string', 'number']),
       debugLog: Module.cwrap('ct_debug_log', null, ['string']),
       debugHeartbeat: Module.cwrap('ct_debug_heartbeat', null, []),
@@ -827,6 +828,10 @@ window.ChiakiTizen = {
       case 'ready': onCoreReady(); break;
       case 'discoveryHosts': onDiscoveryHosts(ev.hosts || []); break;
       case 'registFinished': onRegistFinished(ev); break;
+      case 'videoReleased':
+        // Never while a (new) stream is starting or running.
+        if (!state.streaming && state.screen !== 'stream') resetStreamVideo();
+        break;
       case 'debugLogStatus':
         if (ev.ok === null)
           setDebugLogStatus('Starting (' + (ev.reason || '') + ')\u2026', false);
@@ -1102,9 +1107,10 @@ function resetStreamVideo() {
 
 function show(screenId) {
   if (state.screen === 'stream' && screenId !== 'stream') {
-    resetStreamVideo();
-    // Once more after the native player has finished stopping.
-    setTimeout(function() { if (state.screen !== 'stream') resetStreamVideo(); }, 800);
+    // Ask the native side to release the player; the <video> element is only
+    // cleared/replaced once it confirms ("videoReleased"). Touching it while
+    // the native player still referenced it crashed the next connection.
+    if (C && C.releaseVideo) C.releaseVideo();
   }
   document.querySelectorAll('.screen').forEach(function(s) {
     s.classList.remove('active');

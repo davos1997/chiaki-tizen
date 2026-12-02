@@ -1202,6 +1202,20 @@ CT_EXPORT void ct_debug_log_target(const char *ip, int port)
 	});
 }
 
+namespace { void ReleasePlayer(); }
+
+// UI is leaving the stream screen: release the video player if no session is
+// using it. Replies with a "videoReleased" event once it's safe to touch the
+// <video> element.
+CT_EXPORT void ct_release_video()
+{
+	DispatchToWorker([]() {
+		if(!g_state || g_state->session_active)
+			return; // session teardown will release it and emit the event
+		ReleasePlayer();
+	});
+}
+
 // Called from the UI thread: queue one JS-side log line (no socket work here).
 CT_EXPORT void ct_debug_log(const char *line)
 {
@@ -1221,6 +1235,18 @@ CT_EXPORT void ct_debug_heartbeat()
 namespace
 {
 
+// Worker-thread only. Destroy the EMSS player (if any) and tell the UI the
+// <video> element is free, so it may clear/replace it.
+void ReleasePlayer()
+{
+	if(g_state && g_state->player)
+	{
+		g_state->player->Stop();
+		g_state->player.reset();
+	}
+	EmitEvent("videoReleased");
+}
+
 // Worker-thread only. Fully tears down the current session (if any) so the
 // next start begins from a clean slate. Previously a session that ended on its
 // own (console closed it, network drop, PS-menu quit) left session_active=true
@@ -1233,10 +1259,7 @@ void TeardownSession()
 	CT_RLOG("teardown: begin");
 	g_state->session_stopping = true;
 	// Stop the player first so no more frames are pushed while the session
-	// winds down. The EMSS source closes asynchronously, so the (stopped)
-	// player object is kept alive here and only destroyed when the next
-	// session starts — destroying it immediately after Close() could hang
-	// or crash the TV's media pipeline.
+	// winds down; it is destroyed below once the session is gone.
 	if(g_state->player)
 		g_state->player->Stop();
 	CT_RLOG("teardown: player stopped; chiaki_session_stop");
@@ -1251,6 +1274,11 @@ void TeardownSession()
 	}
 	CT_RLOG("teardown: chiaki_session_fini");
 	chiaki_session_fini(&g_state->session);
+	// Destroy the player now, while its <video> element is still the one in
+	// the page. Keeping it until the next session (as 0.2.4-0.2.8 did) meant
+	// destroying it after the UI had replaced the element, which crashed the
+	// app on the second connection.
+	ReleasePlayer();
 	g_state->session_active = false;
 	g_state->session_stopping = false;
 	CT_RLOG("teardown: done");

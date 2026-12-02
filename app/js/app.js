@@ -387,6 +387,7 @@ function resolvePersistentBackupDir(mode, ok, fail) {
             if (fail) fail(new Error('backup directory missing'));
             return;
           }
+          if (window.__ctReport) window.__ctReport('ui', 'backup: createDirectory');
           try { ok(root.createDirectory(TV_BACKUP_DIR)); }
           catch (err) { if (fail) fail(err); }
         }, mode);
@@ -402,6 +403,7 @@ function resolvePersistentBackupDir(mode, ok, fail) {
 }
 
 function writePersistentBackup() {
+  if (window.__ctReport) window.__ctReport('ui', 'backup: write begin');
   if (persistentBackupTimer) {
     clearTimeout(persistentBackupTimer);
     persistentBackupTimer = null;
@@ -420,10 +422,12 @@ function writePersistentBackup() {
   resolvePersistentBackupDir('rw', function(dir) {
     function writeFile(file) {
       try {
+        if (window.__ctReport) window.__ctReport('ui', 'backup: openStream');
         file.openStream('w', function(stream) {
           try {
             stream.write(text);
             stream.close();
+            if (window.__ctReport) window.__ctReport('ui', 'backup: written');
             setPersistentBackupStatus('saved');
           } catch (err) {
             try { stream.close(); } catch (e) {}
@@ -438,6 +442,7 @@ function writePersistentBackup() {
     }
     try {
       dir.resolve(TV_BACKUP_FILE, writeFile, function() {
+        if (window.__ctReport) window.__ctReport('ui', 'backup: createFile');
         try { writeFile(dir.createFile(TV_BACKUP_FILE)); }
         catch (err) { setPersistentBackupStatus('create failed', err); }
       }, 'rw');
@@ -943,8 +948,9 @@ function onCoreReady() {
     state.broadcastAddr = bcast;
     startDiscovery();
     scheduleDiscoveryWatchdog();
-    // Diagnostics probe runs after discovery is up, never ahead of it.
-    setTimeout(function() { if (C && C.compatProbe) C.compatProbe(); }, 4000);
+    // (The startup compatibility probe was removed: on this TV it crashed a
+    // background thread with "memory access out of bounds" on every launch,
+    // leaving the module in a damaged state.)
   });
   renderConsoleList();
   startNatProbe(false);
@@ -1072,7 +1078,28 @@ function computeBroadcastAddr(cb) {
 // ---------------------------------------------------------------------------
 // Screens & focus (D-pad navigation)
 // ---------------------------------------------------------------------------
+// Fully release the <video> element the stream used. In the low-latency
+// playback modes the TV keeps its hardware video layer — showing black plus
+// the last stream screen — on top of the UI until the element is released, so
+// the console list was drawn underneath but couldn't be seen.
+function resetStreamVideo() {
+  var old = document.getElementById('stream-video');
+  if (!old || !old.parentNode) return;
+  if (window.__ctReport) window.__ctReport('ui', 'resetStreamVideo');
+  try { old.pause(); } catch (e) {}
+  try { old.removeAttribute('src'); old.load(); } catch (e) {}
+  var fresh = document.createElement('video');
+  fresh.id = 'stream-video';
+  fresh.autoplay = true;
+  old.parentNode.replaceChild(fresh, old);
+}
+
 function show(screenId) {
+  if (state.screen === 'stream' && screenId !== 'stream') {
+    resetStreamVideo();
+    // Once more after the native player has finished stopping.
+    setTimeout(function() { if (state.screen !== 'stream') resetStreamVideo(); }, 800);
+  }
   document.querySelectorAll('.screen').forEach(function(s) {
     s.classList.remove('active');
   });
@@ -1973,8 +2000,11 @@ function onRegistFinished(ev) {
     // Restart discovery only once pairing has fully wound down, so its
     // sockets aren't being torn down and recreated at the same moment.
     setTimeout(function() {
+      if (window.__ctReport) window.__ctReport('ui', 'post-pair: show consoles');
       if (state.screen === 'regist') { show('consoles'); renderConsoleList(); }
+      if (window.__ctReport) window.__ctReport('ui', 'post-pair: restart discovery');
       restartDiscovery(); // start polling the newly-paired console's status
+      if (window.__ctReport) window.__ctReport('ui', 'post-pair: done');
     }, 1500);
   } else {
     status.textContent = ev.error ? ('Pairing failed: ' + ev.error)

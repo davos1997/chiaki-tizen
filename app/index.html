@@ -499,7 +499,7 @@
     // localStorage only reaches disk every so often on the TV, so a hard crash
     // can lose the newest lines. Each record is mirrored to IndexedDB, which
     // commits every transaction; the newer copy wins at the next launch.
-    var idb = null, idbReady = false, idbPrev = null, idbWasRunning = null;
+    var idb = null, idbReady = false, idbPrev = null, idbWasRunning = null, idbNative = null;
     var lsPrev = null, lsWasRunning = false;
     try {
       lsWasRunning = localStorage.getItem(RUN_KEY) === '1';
@@ -525,7 +525,8 @@
           idb = req.result;
           try {
             var st = idb.transaction('kv', 'readonly').objectStore('kv');
-            var g1 = st.get(LOG_KEY), g2 = st.get(RUN_KEY);
+            var g1 = st.get(LOG_KEY), g2 = st.get(RUN_KEY), g3 = st.get('nativeTrace');
+            g3.onsuccess = function() { idbNative = g3.result || null; };
             g2.onsuccess = function() {
               idbPrev = g1.result || null;
               idbWasRunning = g2.result === '1';
@@ -545,6 +546,10 @@
       var cands = [];
       if (lsWasRunning && lsPrev && lsPrev.lines && lsPrev.lines.length) cands.push(lsPrev);
       if (idbWasRunning && idbPrev && idbPrev.lines && idbPrev.lines.length) cands.push(idbPrev);
+      // The native trace is written by a background thread, so it keeps
+      // going after a UI freeze; prefer it when it's at least as recent.
+      if ((lsWasRunning || idbWasRunning) && idbNative && idbNative.lines && idbNative.lines.length)
+        cands.push(idbNative);
       cands.sort(function(a, b) { return String(b.savedAt).localeCompare(String(a.savedAt)); });
       return cands[0] || null;
     }
@@ -594,13 +599,14 @@
       panel.id = 'ct-crash-panel';
       panel.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:100000;background:#0b0f17;color:#e8eefc;' +
         'padding:28px 40px;box-sizing:border-box;font-family:monospace;overflow:hidden;';
-      var b = prev.build || {};
+      var b = prev.build || window.__ctBuildInfo || {};
       var head = document.createElement('div');
       head.style.cssText = 'font:bold 30px sans-serif;color:#ffcc66;margin-bottom:6px;';
       head.textContent = 'Chiaki froze or crashed last time \u2014 please take a photo of this screen';
       var sub = document.createElement('div');
       sub.style.cssText = 'font:20px sans-serif;color:#9fb3d9;margin-bottom:14px;';
-      sub.textContent = 'v' + (b.version || '?') + ' (' + (b.commit || '?') + ')  \u00b7  saved ' +
+      sub.textContent = (prev.source ? '[' + prev.source + ']  ' : '') +
+        'v' + (b.version || '?') + ' (' + (b.commit || '?') + ')  \u00b7  saved ' +
         (prev.savedAt || '?') + '  \u00b7  press OK or Back to continue';
       var pre = document.createElement('pre');
       pre.style.cssText = 'margin:0;font-size:19px;line-height:1.3;white-space:pre-wrap;word-break:break-all;';

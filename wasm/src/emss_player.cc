@@ -2,6 +2,19 @@
 
 #include <cstdio>
 #include <cstring>
+
+extern "C" void ct_ntrace(const char *msg);
+// Mirror each log line into the native trace first: stderr output from a
+// thread is handed to the UI thread and blocks if that thread is frozen.
+#define EMSS_LOG(...) do { \
+	char _el[200]; std::snprintf(_el, sizeof(_el), __VA_ARGS__); \
+	size_t _n = std::strlen(_el); if(_n && _el[_n-1] == '\n') _el[_n-1] = 0; \
+	ct_ntrace(_el + (std::strncmp(_el, "[emss] ", 7) == 0 ? 7 : 0)); \
+	std::fprintf(stderr, "%s\n", _el); \
+} while(0)
+
+#include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace chiaki_tizen
@@ -106,7 +119,7 @@ EmssPlayer::EmssPlayer(const char *media_element_id, bool ultra_low_latency)
 	                            : ElementaryMediaStreamSource::LatencyMode::kLow,
 	          ElementaryMediaStreamSource::RenderingMode::kMediaElement)
 {
-	std::fprintf(stderr, "[emss] playback mode: %s\n",
+	EMSS_LOG( "[emss] playback mode: %s\n",
 		ultra_low_latency ? "Tizen 8 (Ultra Low)" : "Tizen 9 (Low compatibility)");
 	source_.SetListener(this);
 	media_element_.SetListener(this);
@@ -143,7 +156,7 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 
 	// Report platform capabilities independently of the selected playback mode.
 	auto ver = samsung::wasm::EmssVersionInfo::Create();
-	std::fprintf(stderr,
+	EMSS_LOG(
 		"[emss] caps: emss=%d legacy=%d ultra_low=%d low_lat_tex=%d decoding_mode=%d "
 		"cfg_validation=%d | media_element valid=%d source valid=%d\n",
 		ver.has_emss ? 1 : 0, ver.has_legacy_emss ? 1 : 0,
@@ -156,7 +169,7 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 	// last Stop(), the source may still be attached to the <video> element.
 	auto rs = source_.GetReadyState();
 	int ready = rs ? static_cast<int>(*rs) : -1;
-	std::fprintf(stderr, "[emss] start: source ready state %d\n", ready);
+	EMSS_LOG( "[emss] start: source ready state %d\n", ready);
 	if(rs && *rs == ElementaryMediaStreamSource::ReadyState::kClosed)
 	{
 		// Still attached and closed: tracks can be (re)added right away.
@@ -164,7 +177,7 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 			std::lock_guard<std::mutex> lock(mutex_);
 			setup_pending_ = false;
 		}
-		std::fprintf(stderr, "[emss] source still attached and closed — setting up directly\n");
+		EMSS_LOG( "[emss] source still attached and closed — setting up directly\n");
 		FinishSetup();
 		return true;
 	}
@@ -172,14 +185,14 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 	{
 		// Still open/ending from the previous session: close it; the
 		// OnSourceClosed() that follows finishes setup (setup_pending_).
-		std::fprintf(stderr, "[emss] source still active — closing before setup\n");
+		EMSS_LOG( "[emss] source still active — closing before setup\n");
 		source_.Close([](samsung::wasm::OperationResult) {});
 		return true;
 	}
 
-	std::fprintf(stderr, "[emss] media element SetSrc begin\n");
+	EMSS_LOG( "[emss] media element SetSrc begin\n");
 	auto src_result = media_element_.SetSrc(&source_);
-	std::fprintf(stderr, "[emss] media element SetSrc returned op=%d\n",
+	EMSS_LOG( "[emss] media element SetSrc returned op=%d\n",
 		static_cast<int>(src_result.operation_result));
 	if(!src_result)
 	{
@@ -188,7 +201,7 @@ bool EmssPlayer::Start(const VideoConfig &video, const AudioConfig &audio)
 			setup_pending_ = false;
 			running_ = false;
 		}
-		std::fprintf(stderr, "[emss] media element SetSrc failed op=%d\n",
+		EMSS_LOG( "[emss] media element SetSrc failed op=%d\n",
 			static_cast<int>(src_result.operation_result));
 		return false;
 	}
@@ -216,7 +229,7 @@ void EmssPlayer::FinishSetup()
 
 	auto state_result = source_.GetReadyState();
 	if(!state_result || *state_result != ElementaryMediaStreamSource::ReadyState::kClosed)
-		std::fprintf(stderr, "[emss] source ready state before AddTrack: %d (op=%d)\n",
+		EMSS_LOG( "[emss] source ready state before AddTrack: %d (op=%d)\n",
 			state_result ? static_cast<int>(*state_result) : -1,
 			static_cast<int>(state_result.operation_result));
 
@@ -225,13 +238,13 @@ void EmssPlayer::FinishSetup()
 	if(video_track_.IsValid())
 	{
 		auto r = source_.RemoveTrack(video_track_);
-		std::fprintf(stderr, "[emss] removed old video track op=%d\n", static_cast<int>(r.operation_result));
+		EMSS_LOG( "[emss] removed old video track op=%d\n", static_cast<int>(r.operation_result));
 		video_track_ = samsung::wasm::ElementaryMediaTrack();
 	}
 	if(audio_track_.IsValid())
 	{
 		auto r = source_.RemoveTrack(audio_track_);
-		std::fprintf(stderr, "[emss] removed old audio track op=%d\n", static_cast<int>(r.operation_result));
+		EMSS_LOG( "[emss] removed old audio track op=%d\n", static_cast<int>(r.operation_result));
 		audio_track_ = samsung::wasm::ElementaryMediaTrack();
 	}
 
@@ -247,7 +260,7 @@ void EmssPlayer::FinishSetup()
 	auto video_result = source_.AddTrack(video_track_config);
 	if(!video_result)
 	{
-		std::fprintf(stderr, "[emss] AddTrack(video) failed op=%d (%ux%u@%u %s)\n",
+		EMSS_LOG( "[emss] AddTrack(video) failed op=%d (%ux%u@%u %s)\n",
 			static_cast<int>(video_result.operation_result),
 			video_config.width, video_config.height, video_config.fps, video_mime);
 		return;
@@ -269,13 +282,13 @@ void EmssPlayer::FinishSetup()
 		audio_config.sample_rate,
 	};
 	auto audio_validation = ElementaryMediaTrack::ValidateAudioConfig(audio_track_config);
-	std::fprintf(stderr, "[emss] audio config ch=%u rate=%u validation op=%d\n",
+	EMSS_LOG( "[emss] audio config ch=%u rate=%u validation op=%d\n",
 		audio_config.channels, audio_config.sample_rate,
 		static_cast<int>(audio_validation.operation_result));
 	auto audio_result = source_.AddTrack(audio_track_config);
 	if(!audio_result)
 	{
-		std::fprintf(stderr, "[emss] AddTrack(audio) failed op=%d (ch=%u rate=%u)\n",
+		EMSS_LOG( "[emss] AddTrack(audio) failed op=%d (ch=%u rate=%u)\n",
 			static_cast<int>(audio_result.operation_result),
 			audio_config.channels, audio_config.sample_rate);
 		return;
@@ -290,17 +303,17 @@ void EmssPlayer::FinishSetup()
 
 	source_.Open([](samsung::wasm::OperationResult r) {
 		if(r != samsung::wasm::OperationResult::kSuccess)
-			std::fprintf(stderr, "[emss] source Open failed op=%d\n", static_cast<int>(r));
+			EMSS_LOG( "[emss] source Open failed op=%d\n", static_cast<int>(r));
 		else
-			std::fprintf(stderr, "[emss] source Open callback success\n");
+			EMSS_LOG( "[emss] source Open callback success\n");
 	});
 	media_element_.Play([](samsung::wasm::OperationResult r) {
 		if(r != samsung::wasm::OperationResult::kSuccess)
-			std::fprintf(stderr, "[emss] media element Play failed op=%d\n", static_cast<int>(r));
+			EMSS_LOG( "[emss] media element Play failed op=%d\n", static_cast<int>(r));
 		else
-			std::fprintf(stderr, "[emss] media element Play callback success\n");
+			EMSS_LOG( "[emss] media element Play callback success\n");
 	});
-	std::fprintf(stderr, "[emss] setup dispatched, source opening\n");
+	EMSS_LOG( "[emss] setup dispatched, source opening\n");
 }
 
 void EmssPlayer::Stop()
@@ -327,7 +340,7 @@ bool EmssPlayer::PushVideoAccessUnit(const uint8_t *buf, size_t buf_size, int32_
 	{
 		video_waiting_count_++;
 		if((video_waiting_count_ % 60) == 0)
-			std::fprintf(stderr,
+			EMSS_LOG(
 				"[emss] video waiting for open track samples=%llu last_size=%zu setup_pending=%d\n",
 				static_cast<unsigned long long>(video_waiting_count_), buf_size,
 				setup_pending_ ? 1 : 0);
@@ -340,7 +353,7 @@ bool EmssPlayer::PushVideoAccessUnit(const uint8_t *buf, size_t buf_size, int32_
 		if(!key && AccessUnitHasCodecHeader(buf, buf_size, video_config_.h265))
 		{
 			video_codec_header_.assign(buf, buf + buf_size);
-			std::fprintf(stderr, "[emss] cached video codec header size=%zu\n", buf_size);
+			EMSS_LOG( "[emss] cached video codec header size=%zu\n", buf_size);
 			return true;
 		}
 		if(!key)
@@ -353,7 +366,7 @@ bool EmssPlayer::PushVideoAccessUnit(const uint8_t *buf, size_t buf_size, int32_
 			// playing, which would masquerade as sustained video loss even
 			// though its root cause is player-side, not network loss.
 			if(video_frame_index_ > 0)
-				std::fprintf(stderr,
+				EMSS_LOG(
 					"[emss] mid-stream re-wait for IDR at frame %llu (track_open=%d)\n",
 					static_cast<unsigned long long>(video_frame_index_), video_track_open_ ? 1 : 0);
 			return false; // ask chiaki for an IDR; decoder must start on one
@@ -387,7 +400,7 @@ bool EmssPlayer::PushVideoAccessUnit(const uint8_t *buf, size_t buf_size, int32_
 		first_key_with_header.insert(first_key_with_header.end(), buf, buf + buf_size);
 		packet_buf = first_key_with_header.data();
 		packet_size = first_key_with_header.size();
-		std::fprintf(stderr,
+		EMSS_LOG(
 			"[emss] prepended video header to first key frame header=%zu frame=%zu total=%zu\n",
 			video_codec_header_.size(), buf_size, packet_size);
 	}
@@ -412,7 +425,7 @@ bool EmssPlayer::PushVideoAccessUnit(const uint8_t *buf, size_t buf_size, int32_
 		// TEMPORARY: Tizen 9 FEC-failure debugging — extra fields distinguish
 		// a real player-side rejection from packets that never reached the
 		// player because chiaki dropped them at the network/FEC layer first.
-		std::fprintf(stderr,
+		EMSS_LOG(
 			"[emss] video AppendPacket failed at frame %llu op=%d "
 			"seen_key_frame=%d video_track_open=%d session_valid=%d\n",
 			static_cast<unsigned long long>(video_frame_index_),
@@ -440,7 +453,7 @@ void EmssPlayer::PushAudioPcm(const int16_t *pcm, size_t samples_per_channel)
 	{
 		audio_waiting_count_++;
 		if((audio_waiting_count_ % 200) == 0)
-			std::fprintf(stderr,
+			EMSS_LOG(
 				"[emss] audio waiting for open track frames=%llu samples=%zu setup_pending=%d\n",
 				static_cast<unsigned long long>(audio_waiting_count_), samples_per_channel,
 				setup_pending_ ? 1 : 0);
@@ -462,7 +475,7 @@ void EmssPlayer::PushAudioPcm(const int16_t *pcm, size_t samples_per_channel)
 			if(abs_sample > peak)
 				peak = abs_sample;
 		}
-		std::fprintf(stderr,
+		EMSS_LOG(
 			"[emss] audio pcm #%u samples=%zu ch=%u bytes=%zu pts=%.3f dur=%.3f peak=%d session=%d\n",
 			audio_debug_count_ + 1, samples_per_channel, audio_config_.channels,
 			data_size, pts, duration, peak, static_cast<int>(audio_session_id_));
@@ -485,35 +498,35 @@ void EmssPlayer::PushAudioPcm(const int16_t *pcm, size_t samples_per_channel)
 	if(append_result)
 		audio_sample_index_ += samples_per_channel;
 	else
-		std::fprintf(stderr, "[emss] audio AppendPacket failed op=%d samples=%zu session=%d\n",
+		EMSS_LOG( "[emss] audio AppendPacket failed op=%d samples=%zu session=%d\n",
 			static_cast<int>(append_result.operation_result),
 			samples_per_channel, static_cast<int>(audio_session_id_));
 }
 
 void EmssPlayer::OnSourceDetached()
 {
-	std::fprintf(stderr, "[emss] source detached\n");
+	EMSS_LOG( "[emss] source detached\n");
 }
 
 void EmssPlayer::OnSourceOpenPending()
 {
-	std::fprintf(stderr, "[emss] source open pending\n");
+	EMSS_LOG( "[emss] source open pending\n");
 }
 
 void EmssPlayer::OnSourceOpen()
 {
-	std::fprintf(stderr, "[emss] source open\n");
+	EMSS_LOG( "[emss] source open\n");
 }
 
 void EmssPlayer::OnSourceEnded()
 {
-	std::fprintf(stderr, "[emss] source ended\n");
+	EMSS_LOG( "[emss] source ended\n");
 }
 
 void EmssPlayer::OnPipelineError(samsung::wasm::MediaPipelineError error_code,
 	const char *error_message)
 {
-	std::fprintf(stderr, "[emss] pipeline error code=%d message=%s\n",
+	EMSS_LOG( "[emss] pipeline error code=%d message=%s\n",
 		static_cast<int>(error_code), error_message ? error_message : "unknown");
 }
 
@@ -535,11 +548,11 @@ void EmssPlayer::OnSourceClosed()
 	}
 	if(do_setup)
 	{
-		std::fprintf(stderr, "[emss] source attached — finishing setup\n");
+		EMSS_LOG( "[emss] source attached — finishing setup\n");
 		FinishSetup();
 	}
 	else
-		std::fprintf(stderr, "[emss] source closed\n");
+		EMSS_LOG( "[emss] source closed\n");
 }
 
 void EmssPlayer::OnTrackOpen()
@@ -554,7 +567,7 @@ void EmssPlayer::OnTrackOpen()
 		audio_session_id_ = *audio_session;
 	auto video_mode = video_track_.GetActiveDecodingMode();
 	auto audio_mode = audio_track_.GetActiveDecodingMode();
-	std::fprintf(stderr,
+	EMSS_LOG(
 		"[emss] track open (video=%d audio=%d waited_video=%llu waited_audio=%llu "
 		"video_session=%d(op=%d) audio_session=%d(op=%d) video_mode=%d(op=%d) audio_mode=%d(op=%d))\n",
 		video_track_open_ ? 1 : 0, audio_track_open_ ? 1 : 0,
@@ -595,7 +608,7 @@ void EmssPlayer::OnTrackClosed(ElementaryMediaTrack::CloseReason reason)
 		case ElementaryMediaTrack::CloseReason::kTrackEnded: reason_name = "kTrackEnded"; break;
 		default: break;
 	}
-	std::fprintf(stderr, "[emss] track closed, reason=%s (%d) video_frame_index=%llu\n",
+	EMSS_LOG( "[emss] track closed, reason=%s (%d) video_frame_index=%llu\n",
 		reason_name, static_cast<int>(reason),
 		static_cast<unsigned long long>(frame_index_at_close));
 }
@@ -613,43 +626,43 @@ void EmssPlayer::OnSessionIdChanged(samsung::wasm::SessionId session_id)
 
 void EmssPlayer::OnAppendError(samsung::wasm::OperationResult operation_result)
 {
-	std::fprintf(stderr, "[emss] append async error op=%d\n",
+	EMSS_LOG( "[emss] append async error op=%d\n",
 		static_cast<int>(operation_result));
 }
 
 void EmssPlayer::OnPlaying()
 {
-	std::fprintf(stderr, "[emss] media element playing\n");
+	EMSS_LOG( "[emss] media element playing\n");
 }
 
 void EmssPlayer::OnLoadedMetadata()
 {
-	std::fprintf(stderr, "[emss] media element loadedmetadata\n");
+	EMSS_LOG( "[emss] media element loadedmetadata\n");
 }
 
 void EmssPlayer::OnLoadedData()
 {
-	std::fprintf(stderr, "[emss] media element loadeddata\n");
+	EMSS_LOG( "[emss] media element loadeddata\n");
 }
 
 void EmssPlayer::OnCanPlay()
 {
-	std::fprintf(stderr, "[emss] media element canplay\n");
+	EMSS_LOG( "[emss] media element canplay\n");
 }
 
 void EmssPlayer::OnCanPlayThrough()
 {
-	std::fprintf(stderr, "[emss] media element canplaythrough\n");
+	EMSS_LOG( "[emss] media element canplaythrough\n");
 }
 
 void EmssPlayer::OnWaiting()
 {
-	std::fprintf(stderr, "[emss] media element waiting\n");
+	EMSS_LOG( "[emss] media element waiting\n");
 }
 
 void EmssPlayer::OnError(samsung::html::MediaError, const char *error_msg)
 {
-	std::fprintf(stderr, "[emss] media element error: %s\n", error_msg ? error_msg : "unknown");
+	EMSS_LOG( "[emss] media element error: %s\n", error_msg ? error_msg : "unknown");
 }
 
 bool EmssPlayer::RefreshTrackOpenState()

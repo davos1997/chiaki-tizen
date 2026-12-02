@@ -129,7 +129,7 @@ void EmitJson(const std::string &json)
 	// Log the hand-off to the UI thread and its return: if the UI thread is
 	// frozen, the last "-> JS" without a matching "<- JS" shows where.
 	std::string ev_type;
-	bool trace = rlog::enabled.load();
+	bool trace = true;
 	if(trace)
 	{
 		ev_type = EventTypeOf(json);
@@ -329,8 +329,74 @@ long long NowMs()
 		std::chrono::steady_clock::now() - t0).count();
 }
 
+} // namespace rlog
+
+// ---------------------------------------------------------------------------
+// Native trace: crash-surviving log written WITHOUT the UI thread.
+// Every native log line / step marker goes into a lock-free ring buffer in
+// shared wasm memory. A dedicated pthread runs a JS interval (in its own
+// worker) that copies the latest lines into IndexedDB every 300 ms, so even
+// if the UI thread freezes, the next launch can show what the native side
+// was doing and how long the UI thread had been unresponsive.
+// ---------------------------------------------------------------------------
+namespace ntrace {
+constexpr int kSlots = 128;
+constexpr int kLen = 200;
+char buf[kSlots][kLen];
+std::atomic<unsigned> seq{0};
+std::atomic<int> ui_heartbeat_ms{0};
+std::atomic<bool> persister_started{false};
+
+void Push(const char *src, const char *msg)
+{
+	unsigned n = seq.fetch_add(1);
+	char *slot = buf[n % kSlots];
+	std::snprintf(slot, kLen, "+%lldms [%s] %s", (long long)rlog::NowMs(), src, msg ? msg : "");
+}
+
+void StartPersister()
+{
+	if(persister_started.exchange(true))
+		return;
+	std::thread([]() {
+		EM_ASM({
+			var seqPtr = $0; var bufPtr = $1; var slots = $2; var len = $3; var hbPtr = $4;
+			var db = null; var lastSeq = -1; var lastWrite = 0;
+			try {
+				var r = indexedDB.open('ctCrashLog', 1);
+				r.onupgradeneeded = function() { r.result.createObjectStore('kv'); };
+				r.onsuccess = function() { db = r.result; };
+			} catch (e) {}
+			setInterval(function() {
+				if (!db) return;
+				var seq = Atomics.load(HEAPU32, seqPtr >> 2);
+				var now = _ct_now_ms();
+				var hb = Atomics.load(HEAP32, hbPtr >> 2);
+				var stalled = hb && (now - hb) > 1500;
+				if (seq === lastSeq && !(stalled && Date.now() - lastWrite > 2000)) return;
+				lastSeq = seq;
+				lastWrite = Date.now();
+				var n = Math.min(seq, 70); var lines = [];
+				for (var i = seq - n; i < seq; i++) lines.push(UTF8ToString(bufPtr + (i % slots) * len));
+				lines.push('[trace] UI thread last responded ' + (hb ? (now - hb) : -1) + 'ms ago');
+				try {
+					db.transaction('kv', 'readwrite').objectStore('kv').put(
+						{ savedAt: new Date().toISOString(), source: 'native trace', lines: lines },
+						'nativeTrace');
+				} catch (e) {}
+			}, 300);
+		}, (int)(intptr_t)&seq, (int)(intptr_t)&buf[0][0], kSlots, kLen, (int)(intptr_t)&ui_heartbeat_ms);
+	}).detach();
+}
+} // namespace ntrace
+
+extern "C" EMSCRIPTEN_KEEPALIVE int ct_now_ms() { return (int)rlog::NowMs(); }
+extern "C" void ct_ntrace(const char *msg) { ntrace::Push("emss", msg); }
+
+namespace rlog {
 void Push(const char *src, const std::string &line)
 {
+	ntrace::Push(src, line.c_str());
 	if(!enabled.load())
 		return;
 	char prefix[64];
@@ -443,14 +509,13 @@ void rlog::ReportStatus(bool ok, const std::string &reason)
 }
 
 #define CT_RLOG(...) do { \
-	if(rlog::enabled.load()) { \
 		char _rl[512]; std::snprintf(_rl, sizeof(_rl), __VA_ARGS__); \
 		rlog::Push("native", _rl); \
-	} } while(0)
+	} while(0)
 
 void LogCb(ChiakiLogLevel level, const char *msg, void *user)
 {
-	if(msg && rlog::enabled.load())
+	if(msg)
 	{
 		char lvl[2] = { chiaki_log_level_char(level), 0 };
 		rlog::Push(lvl[0] == 'V' ? "chiaki:V" : (std::string("chiaki:") + lvl).c_str(), msg);
@@ -908,6 +973,7 @@ CT_EXPORT int ct_init()
 	CT_CHECKPOINT("chiaki_log_init begin");
 	chiaki_log_init(&g_state->log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE, LogCb, nullptr);
 	CT_CHECKPOINT("chiaki_log_init done");
+	ntrace::StartPersister();
 	CT_CHECKPOINT("controller_state_set_idle begin");
 	chiaki_controller_state_set_idle(&g_state->controller_state);
 	chiaki_controller_state_set_idle(&g_state->pending_controller);
@@ -1079,7 +1145,9 @@ CT_EXPORT int ct_wakeup(const char *host, const char *regist_key_b64, int ps5)
 		memcpy(key_str, regist_key, CHIAKI_SESSION_AUTH_SIZE);
 		uint64_t credential = strtoull(key_str, nullptr, 16);
 
+		CT_RLOG("wakeup: sending to %s", h.c_str());
 		ChiakiErrorCode err = chiaki_discovery_wakeup(&g_state->log, nullptr, h.c_str(), credential, ps5 != 0);
+		CT_RLOG("wakeup: send returned %d", (int)err);
 		if(err != CHIAKI_ERR_SUCCESS)
 			CHIAKI_LOGE(&g_state->log, "wakeup failed: %s", chiaki_error_string(err));
 	});
@@ -1225,7 +1293,7 @@ CT_EXPORT void ct_release_video()
 // Called from the UI thread: queue one JS-side log line (no socket work here).
 CT_EXPORT void ct_debug_log(const char *line)
 {
-	if(line && rlog::enabled.load())
+	if(line)
 		rlog::Push("js", line);
 }
 
@@ -1234,6 +1302,7 @@ CT_EXPORT void ct_debug_log(const char *line)
 CT_EXPORT void ct_debug_heartbeat()
 {
 	rlog::main_heartbeat_ms = rlog::NowMs();
+	ntrace::ui_heartbeat_ms = (int)rlog::NowMs();
 }
 
 // --- Streaming session -------------------------------------------------------
@@ -1320,6 +1389,7 @@ void TeardownSession()
 	bool want_hevc = requested_codec == CHIAKI_CODEC_H265
 		|| requested_codec == CHIAKI_CODEC_H265_HDR;
 	bool want_hdr = requested_codec == CHIAKI_CODEC_H265_HDR;
+	CT_RLOG("session_start: begin (worker)");
 	if(g_state && g_state->session_active)
 	{
 		CHIAKI_LOGI(&g_state->log, "previous session still allocated; tearing it down before reconnecting");
@@ -1403,11 +1473,15 @@ void TeardownSession()
 	{
 		int mode = g_ultra_low_latency.load() ? 1 : 0;
 		if(!g_state->players[mode])
+		{
+			CT_RLOG("session_start: creating player (mode %d)", mode);
 			g_state->players[mode] = new chiaki_tizen::EmssPlayer("stream-video", mode == 1);
+		}
 		else
 			CT_RLOG("reusing persistent player (mode %d)", mode);
 		g_state->player = g_state->players[mode];
 	}
+	CT_RLOG("session_start: player Start");
 	if(!g_state->player->Start(video_cfg, chiaki_tizen::AudioConfig{}))
 	{
 		g_state->player->Stop();
@@ -1416,6 +1490,7 @@ void TeardownSession()
 		return;
 	}
 
+	CT_RLOG("session_start: chiaki_session_init");
 	ChiakiErrorCode err = chiaki_session_init(&g_state->session, &connect_info, &g_state->log);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
@@ -1436,7 +1511,9 @@ void TeardownSession()
 	chiaki_session_set_video_sample_cb(&g_state->session, VideoSampleCb, g_state);
 	chiaki_session_set_event_cb(&g_state->session, SessionEventCb, g_state);
 
+	CT_RLOG("session_start: chiaki_session_start");
 	err = chiaki_session_start(&g_state->session);
+	CT_RLOG("session_start: chiaki_session_start returned %d", (int)err);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(&g_state->log, "session start failed: %s", chiaki_error_string(err));

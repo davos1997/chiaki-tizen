@@ -1015,7 +1015,7 @@ function startNetworkDebugLog(ip) {
   ip = String(ip || '').trim();
   if (!C || !C.debugLogTarget) return;
   if (!ip) {
-    window.__ctRemoteLog = null;
+    window.__ctRemoteLog = traceLine;
     C.debugLogTarget('', 0);
     setDebugLogStatus('Off.', false);
     return;
@@ -1025,7 +1025,7 @@ function startNetworkDebugLog(ip) {
     return;
   }
   C.debugLogTarget(ip, DEBUG_LOG_PORT);
-  window.__ctRemoteLog = function(line) { C.debugLog(String(line).slice(0, 1300)); };
+  window.__ctRemoteLog = traceLine;
   // Send what was logged before this point too (boot, discovery, etc.).
   var backlog = (window.__ctDiagnostics || []).slice(-300);
   C.debugLog('---- backlog (' + backlog.length + ' lines) ----');
@@ -1044,7 +1044,17 @@ function setDebugLogStatus(text, isErr) {
   el.className = 'status ' + (isErr ? 'err' : 'ok');
 }
 
+// Every JS log line also goes into the native trace (which is saved to
+// IndexedDB by a background thread, independent of this UI thread). Native
+// chiaki/emss lines are already in it, so they're skipped here.
+function traceLine(line) {
+  line = String(line);
+  if (/\[(chiaki:|emss\])/.test(line)) return;
+  C.debugLog(line.slice(0, 190));
+}
+
 function initNetworkDebugLog() {
+  window.__ctRemoteLog = traceLine;
   setInterval(function() { if (C && C.debugHeartbeat) C.debugHeartbeat(); }, 500);
   var saved = localStorage.getItem(DEBUG_LOG_KEY) || '';
   var input = document.getElementById('setting-debug-log-target');

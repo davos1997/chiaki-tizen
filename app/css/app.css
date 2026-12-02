@@ -899,3 +899,8 @@ body.perf-ui .ps-particles { display: none; }
 }
 @keyframes ps-pulse { 0%, 100% { transform: scale(0.82); opacity: 0.75; } 50% { transform: scale(1.06); opacity: 1; } }
 @keyframes ps-sweep { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }
+
+/* Disconnect / error states run while the TV's low-latency video layer may
+   still be active: keep them static (no full-screen animated layers). */
+.stream-overlay.leaving .ps-bg, .stream-overlay.error .ps-bg { display: none; }
+.stream-overlay.leaving .ps-ring b, .stream-overlay.error .ps-ring b { animation: none; }

@@ -1251,7 +1251,15 @@ void ReleasePlayer()
 		g_state->player->Stop();
 		g_state->player = nullptr;
 	}
-	EmitEvent("videoReleased");
+	// Asynchronous: never make the worker wait on the UI thread during
+	// teardown (a synchronous hand-off here is a deadlock risk).
+	char *heap = strdup("{\"type\":\"videoReleased\"}");
+	MAIN_THREAD_ASYNC_EM_ASM({
+		var s = UTF8ToString($0);
+		_free($0);
+		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
+			window.ChiakiTizen._onEvent(s);
+	}, heap);
 }
 
 // Worker-thread only. Fully tears down the current session (if any) so the

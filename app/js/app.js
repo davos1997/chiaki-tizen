@@ -1719,7 +1719,10 @@ function connectSavedConsole(entry) {
 
   if (discovered || lanAddress || !token) {
     if (window.__ctReport)
-      window.__ctReport('route', 'local (discovered=' + discovered + ' lanAddress=' + lanAddress + ')');
+      window.__ctReport('route', 'local (discovered=' + discovered + ' lanAddress=' + lanAddress +
+        ' state=' + (discovered ? state.discovered[entry.host].state : '?') + ')');
+    var d0 = state.discovered[entry.host];
+    if (d0 && d0.state === 'standby') { wakeThenStream(entry); return; }
     startStream(entry);
     return;
   }
@@ -1784,6 +1787,43 @@ function startRemoteStream(saved) {
     setFailureStage('remote-session-error', e && e.message ? e.message : 'failed');
     onStreamQuit({ reason: 'remote: ' + (e && e.message ? e.message : 'failed') });
   });
+}
+
+// Console is in rest mode: send the wake-up packet, wait for discovery to
+// report it ready, then connect. Previously the app started a session against
+// a sleeping console, which never answers.
+var WAKE_TIMEOUT_MS = 45000;
+function wakeThenStream(entry) {
+  if (window.__ctReport) window.__ctReport('ui', 'waking console ' + entry.host);
+  show('stream');
+  setStreamOverlay('loading', 'Waking up your console\u2026', 'Press Back to cancel',
+    streamConsoleName(entry));
+  C.wakeup(entry.host, entry.registKeyB64, entry.ps5 ? 1 : 0);
+  var started = Date.now(), lastWake = started;
+  (function poll() {
+    var d = state.discovered[entry.host];
+    if (d && d.state === 'ready') {
+      state.pendingConnectTimer = null;
+      if (window.__ctReport) window.__ctReport('ui', 'console awake after ' + (Date.now() - started) + 'ms');
+      // Give the console a moment to bring Remote Play up after waking.
+      state.pendingConnectTimer = setTimeout(function() {
+        state.pendingConnectTimer = null;
+        startStream(entry);
+      }, 2500);
+      return;
+    }
+    if (Date.now() - started > WAKE_TIMEOUT_MS) {
+      state.pendingConnectTimer = null;
+      setStreamOverlay('error', 'Your console didn\u2019t wake up',
+        'Check it\u2019s set to stay connected to the internet in rest mode \u00b7 press Back');
+      return;
+    }
+    if (Date.now() - lastWake > 8000) {
+      lastWake = Date.now();
+      C.wakeup(entry.host, entry.registKeyB64, entry.ps5 ? 1 : 0);
+    }
+    state.pendingConnectTimer = setTimeout(poll, 500);
+  })();
 }
 
 function wakeConsole(card) {
@@ -2684,6 +2724,7 @@ function startStream(saved) {
   }
   var host = saved.host, ps5 = !!saved.ps5;
   setFailureStage('local-session-start', '');
+  state.streamConnected = false;
   resetStreamMilestones('local ' + (ps5 ? 'ps5' : 'ps4'));
   show('stream');
   var video = document.getElementById('stream-video');
@@ -2719,6 +2760,20 @@ function startStream(saved) {
   }
   state.streaming = true;
   startGamepadLoop();
+  armConnectWatchdog();
+}
+
+// If the stream hasn't connected within 30s, stop waiting and say so (Back
+// works at any point too).
+var CONNECT_TIMEOUT_MS = 30000;
+function armConnectWatchdog() {
+  if (state.connectWatchdog) clearTimeout(state.connectWatchdog);
+  state.connectWatchdog = setTimeout(function() {
+    state.connectWatchdog = null;
+    if (!state.streaming || state.streamConnected) return;
+    if (window.__ctReport) window.__ctReport('ui', 'connect watchdog fired');
+    onStreamQuit({ reason: 'The console did not respond (timed out)' });
+  }, CONNECT_TIMEOUT_MS);
 }
 
 function stopStream() {
@@ -2730,6 +2785,7 @@ function stopStream() {
   }
   // Session already over (disconnected / failed to start): Back just leaves.
   if (!state.streaming) { leaveDeadStream(); return; }
+  if (state.connectWatchdog) { clearTimeout(state.connectWatchdog); state.connectWatchdog = null; }
   var wasRemote = state.currentIsRemote;
   state.streaming = false;
   if (wasRemote && window.ChiakiTizen && window.ChiakiTizen.psnTransport)
@@ -2746,6 +2802,8 @@ function stopStream() {
 }
 
 function onStreamConnected() {
+  state.streamConnected = true;
+  if (state.connectWatchdog) { clearTimeout(state.connectWatchdog); state.connectWatchdog = null; }
   markStreamMilestone('connectedAt');
   state.lastFailureStage = 'none';
   state.lastFailureReason = '';
@@ -2756,6 +2814,7 @@ function onStreamQuit(ev) {
   if (window.__ctReport) window.__ctReport('ui', 'onStreamQuit streaming=' + state.streaming + ' reason=' + (ev && ev.reason));
   // A quit for a session we already stopped ourselves (Back/Return) — the
   // UI has moved on; don't flash "Disconnected" or yank focus away.
+  if (state.connectWatchdog) { clearTimeout(state.connectWatchdog); state.connectWatchdog = null; }
   if (!state.streaming) return;
   markStreamMilestone('quitAt');
   setFailureStage('stream-quit', ev.reason || 'unknown');

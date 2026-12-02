@@ -1707,6 +1707,7 @@ var DISCOVERY_GRACE_MS = 6000;
 // was sitting on the same network. Local is now preferred whenever the console
 // is plausibly on the LAN; internet play is only used when it clearly isn't.
 function connectSavedConsole(entry) {
+  state.wakeRetry = null;
   if (state.pendingConnectTimer) {
     clearTimeout(state.pendingConnectTimer);
     state.pendingConnectTimer = null;
@@ -1808,8 +1809,9 @@ function wakeThenStream(entry) {
       // Give the console a moment to bring Remote Play up after waking.
       state.pendingConnectTimer = setTimeout(function() {
         state.pendingConnectTimer = null;
+        state.wakeRetry = { entry: entry, left: 3 };
         startStream(entry);
-      }, 2500);
+      }, 3000);
       return;
     }
     if (Date.now() - started > WAKE_TIMEOUT_MS) {
@@ -2777,6 +2779,7 @@ function armConnectWatchdog() {
 }
 
 function stopStream() {
+  state.wakeRetry = null;
   if (state.pendingConnectTimer) {
     // Back pressed while still waiting for discovery: cancel and go back.
     clearTimeout(state.pendingConnectTimer);
@@ -2803,6 +2806,7 @@ function stopStream() {
 
 function onStreamConnected() {
   state.streamConnected = true;
+  state.wakeRetry = null;
   if (state.connectWatchdog) { clearTimeout(state.connectWatchdog); state.connectWatchdog = null; }
   markStreamMilestone('connectedAt');
   state.lastFailureStage = 'none';
@@ -2816,6 +2820,25 @@ function onStreamQuit(ev) {
   // UI has moved on; don't flash "Disconnected" or yank focus away.
   if (state.connectWatchdog) { clearTimeout(state.connectWatchdog); state.connectWatchdog = null; }
   if (!state.streaming) return;
+  // Just woke the console and it isn't ready for Remote Play yet (it reports
+  // "ready" before Remote Play is up, and may still be at the profile
+  // screen): retry a few times instead of giving up.
+  var wr = state.wakeRetry;
+  if (wr && !state.streamConnected && wr.left > 0) {
+    wr.left--;
+    if (window.__ctReport) window.__ctReport('ui', 'retrying after wake (' + wr.left + ' left), reason=' + (ev && ev.reason));
+    state.streaming = false;
+    if (C) C.sessionStop();
+    stopGamepadLoop();
+    setStreamOverlay('loading', 'Your console is starting up\u2026', 'Press Back to cancel',
+      streamConsoleName(wr.entry));
+    state.pendingConnectTimer = setTimeout(function() {
+      state.pendingConnectTimer = null;
+      startStream(wr.entry);
+    }, 6000);
+    return;
+  }
+  state.wakeRetry = null;
   markStreamMilestone('quitAt');
   setFailureStage('stream-quit', ev.reason || 'unknown');
   var wasRemote = state.currentIsRemote;

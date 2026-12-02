@@ -1662,7 +1662,8 @@ function openRegist(host, ps5, account, label) {
   document.getElementById('regist-target').value = ps5 ? 'ps5' : 'ps4';
   syncTvSelect('regist-target');
   document.getElementById('regist-account').value =
-    (account != null && account !== '') ? account : (localStorage.getItem(LOCAL_PAIRING_ACCOUNT_KEY) || '');
+    (account != null && account !== '' && normalizeAccountId(account))
+      ? normalizeAccountId(account) : defaultPairingAccount();
   document.getElementById('regist-label').value = label || '';
   document.getElementById('regist-status').textContent = '';
   updateAccountHint();
@@ -1670,14 +1671,96 @@ function openRegist(host, ps5, account, label) {
   show('regist');
 }
 
-// Live-decode the entered PSN Account ID base64 to its numeric account id.
+// Decimal account id string -> chiaki's 8-byte little-endian base64.
+// No BigInt (older Tizen WebKit lacks it). Returns '' if out of range.
+function accountDecimalToB64(decimal) {
+  decimal = String(decimal || '').replace(/^0+/, '');
+  if (!decimal || !/^\d{1,20}$/.test(decimal)) return '';
+  var bytes = [];
+  for (var i = 0; i < 8; i++) {
+    var q = '', rem = 0;
+    for (var j = 0; j < decimal.length; j++) {
+      var n = rem * 10 + (decimal.charCodeAt(j) - 48);
+      var d = Math.floor(n / 256);
+      rem = n % 256;
+      if (q || d) q += String(d);
+    }
+    bytes.push(rem);
+    decimal = q || '0';
+  }
+  if (decimal !== '0') return ''; // didn't fit in 64 bits
+  var bin = '';
+  for (var k = 0; k < 8; k++) bin += String.fromCharCode(bytes[k]);
+  return btoa(bin);
+}
+
+// Accept the PSN Account ID in any form people actually have it in and return
+// the canonical base64 chiaki needs, or '' if it isn't a valid account id:
+//  - the plain number (e.g. 1234567890123456789) — easiest on a TV remote
+//  - base64, with or without '=' padding, URL-safe (-_) or standard (+/),
+//    with stray spaces/newlines from copy-paste
+// Previously only exact padded base64 was accepted; anything else failed
+// pairing with "bad PSN account id".
+function normalizeAccountId(input) {
+  var raw = String(input || '').replace(/\s+/g, '');
+  if (!raw) return '';
+  if (/^\d+$/.test(raw)) {
+    var fromDec = accountDecimalToB64(raw);
+    if (fromDec) return fromDec;
+    // fall through: an all-digit string could in theory be base64 too
+  }
+  var b = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (!/^[A-Za-z0-9+/]+$/.test(b)) return '';
+  while (b.length % 4) b += '=';
+  var bin;
+  try { bin = atob(b); } catch (e) { return ''; }
+  if (bin.length !== 8) return '';
+  return btoa(bin);
+}
+
+// The account id from the PSN sign-in, if there is one.
+function psnLoginAccountB64() {
+  return normalizeAccountId(localStorage.getItem('psnRemoteAccountId') || '') ||
+    normalizeAccountId(localStorage.getItem('psnRemoteAccountIdDecimal') || '');
+}
+
+// Value to pre-fill the pairing field with: the remembered one if valid,
+// otherwise the account id from the PSN sign-in.
+function defaultPairingAccount() {
+  var saved = normalizeAccountId(localStorage.getItem(LOCAL_PAIRING_ACCOUNT_KEY) || '');
+  return saved || psnLoginAccountB64();
+}
+
+// Live feedback on the entered PSN Account ID.
 function updateAccountHint() {
   var hintEl = document.getElementById('regist-account-hint');
   if (!hintEl) return;
-  var b64 = document.getElementById('regist-account').value.trim();
-  if (!b64) { hintEl.textContent = ''; return; }
-  var dec = accountIdDecimal(b64);
-  hintEl.textContent = dec ? ('Account ID: ' + dec) : 'Not a valid account ID';
+  var input = document.getElementById('regist-account').value.trim();
+  if (!input) {
+    hintEl.textContent = psnLoginAccountB64()
+      ? 'Leave blank to use the account you signed in to PSN with.'
+      : 'Enter your PSN Account ID (the number), or sign in to PSN in Settings to fill it automatically.';
+    return;
+  }
+  var b64 = normalizeAccountId(input);
+  hintEl.textContent = b64
+    ? ('\u2713 Account ID ' + accountIdDecimal(b64))
+    : 'Not a valid PSN Account ID \u2014 enter the number (up to 20 digits) or its base64 form.';
+}
+
+// Read + validate the pairing field, falling back to the PSN sign-in account.
+function resolvePairingAccount(statusEl) {
+  var input = document.getElementById('regist-account').value.trim();
+  var b64 = input ? normalizeAccountId(input) : psnLoginAccountB64();
+  if (!b64) {
+    statusEl.textContent = input
+      ? 'That PSN Account ID isn\u2019t valid. Enter the number (e.g. 1234567890123456789) or sign in to PSN in Settings.'
+      : 'Enter your PSN Account ID, or sign in to PSN in Settings so it can be filled in automatically.';
+    statusEl.className = 'status err';
+    return '';
+  }
+  document.getElementById('regist-account').value = b64;
+  return b64;
 }
 
 function submitRegist() {
@@ -1690,16 +1773,18 @@ function submitRegist() {
 
   var host = document.getElementById('regist-host').value.trim();
   var ps5 = document.getElementById('regist-target').value === 'ps5';
-  var account = document.getElementById('regist-account').value.trim();
   var label = document.getElementById('regist-label').value.trim();
-  var pin = parseInt(document.getElementById('regist-pin').value.trim(), 10);
+  var pinText = document.getElementById('regist-pin').value.replace(/\s+/g, '');
+  var pin = parseInt(pinText, 10);
   var status = document.getElementById('regist-status');
 
-  if (!host || !account || isNaN(pin)) {
-    status.textContent = 'Fill in the console IP, PSN account ID and the 8-digit code.';
+  if (!host || !/^\d{8}$/.test(pinText)) {
+    status.textContent = 'Fill in the console IP and the 8-digit code shown on the console.';
     status.className = 'status err';
     return;
   }
+  var account = resolvePairingAccount(status);
+  if (!account) return;
   status.textContent = 'Pairing\u2026';
   status.className = 'status';
   localStorage.setItem(LOCAL_PAIRING_ACCOUNT_KEY, account);
@@ -1726,16 +1811,17 @@ function submitAutoRegist() {
 
   var host = document.getElementById('regist-host').value.trim();
   var ps5 = document.getElementById('regist-target').value === 'ps5';
-  var account = document.getElementById('regist-account').value.trim();
   var label = document.getElementById('regist-label').value.trim();
   var status = document.getElementById('regist-status');
   var d = state.discovered[host];
 
-  if (!host || !account || !d) {
-    status.textContent = 'Automatic pairing needs a local discovered console and PSN Account ID.';
+  if (!host || !d) {
+    status.textContent = 'Automatic pairing needs the console to be found on your network first.';
     status.className = 'status err';
     return;
   }
+  var account = resolvePairingAccount(status);
+  if (!account) return;
   if (!window.ChiakiPSN || !window.ChiakiPSN.autoRegister || !window.ChiakiPSN.loadToken()) {
     status.textContent = 'Sign in to PSN first, then try automatic pairing again.';
     status.className = 'status err';
@@ -2997,8 +3083,7 @@ function bootApp() {
 
   // Restore remembered local-pairing Account ID. PSN Remote login uses separate
   // storage so it cannot overwrite this field.
-  var savedAccount = localStorage.getItem(LOCAL_PAIRING_ACCOUNT_KEY) || '';
-  document.getElementById('regist-account').value = savedAccount;
+  document.getElementById('regist-account').value = defaultPairingAccount();
 
   setModuleStatus(state.moduleStatus, false);
   setTimeout(function() {

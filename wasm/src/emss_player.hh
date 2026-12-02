@@ -59,6 +59,9 @@ public:
 
 	bool Start(const VideoConfig &video, const AudioConfig &audio);
 	void Stop();
+	// After Stop(): unhook every listener so this (never destroyed) player
+	// stops reacting to the <video> element / later sessions. Not restartable.
+	void Retire();
 
 	// Called from chiaki's video receiver thread. buf is a full Annex-B
 	// access unit. frames_lost is chiaki's count of frames dropped

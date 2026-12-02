@@ -272,7 +272,12 @@ struct BridgeState
 	// next connection). One player per latency mode is created on first use
 	// and reused for every stream (Stop() between sessions, Start() again).
 	chiaki_tizen::EmssPlayer *player = nullptr;
-	chiaki_tizen::EmssPlayer *players[2] = { nullptr, nullptr };
+	// Stopped players from earlier sessions. Never deleted (destroying
+	// Samsung's EMSS objects crashed the app); a fresh player is needed for
+	// every session because an EMSS source can't be re-attached once the UI
+	// has detached it from the <video> element (DECODER_ERROR_NOT_SUPPORTED,
+	// setup never completes -> black screen on the second connection).
+	std::vector<chiaki_tizen::EmssPlayer *> retired_players;
 	ChiakiControllerState controller_state;
 	// Latest controller state from JS, handed to the worker. The browser main
 	// thread must never call into chiaki directly: doing so raced with session
@@ -1348,15 +1353,26 @@ CT_EXPORT void ct_debug_heartbeat()
 namespace
 {
 
-// Worker-thread only. Stop the current player (it is kept for reuse, never
-// destroyed) and tell the UI it may detach the <video> element's source,
-// which releases the TV's hardware video layer.
+// Worker-thread only. Stop the current player and silence it for good; it is
+// kept (never destroyed) but never used again.
+void RetirePlayer()
+{
+	if(!g_state || !g_state->player)
+		return;
+	g_state->player->Stop();
+	g_state->player->Retire();
+	g_state->retired_players.push_back(g_state->player);
+	g_state->player = nullptr;
+	CT_RLOG("player retired (%zu kept)", g_state->retired_players.size());
+}
+
+// Worker-thread only. Retire the current player and tell the UI it may detach
+// the <video> element's source, which releases the TV's hardware video layer.
 void ReleasePlayer()
 {
 	if(g_state && g_state->player)
 	{
-		g_state->player->Stop();
-		g_state->player = nullptr;
+		RetirePlayer();
 	}
 	// Asynchronous: never make the worker wait on the UI thread during
 	// teardown (a synchronous hand-off here is a deadlock risk).
@@ -1499,25 +1515,14 @@ void TeardownSession()
 
 	if(g_state->player)
 	{
-		g_state->player->Stop();
-		g_state->player = nullptr;
+		RetirePlayer();
 	}
-	{
-		int mode = g_ultra_low_latency.load() ? 1 : 0;
-		if(!g_state->players[mode])
-		{
-			CT_RLOG("session_start: creating player (mode %d)", mode);
-			g_state->players[mode] = new chiaki_tizen::EmssPlayer("stream-video", mode == 1);
-		}
-		else
-			CT_RLOG("reusing persistent player (mode %d)", mode);
-		g_state->player = g_state->players[mode];
-	}
+	CT_RLOG("session_start: creating player (ultra_low=%d)", g_ultra_low_latency.load() ? 1 : 0);
+	g_state->player = new chiaki_tizen::EmssPlayer("stream-video", g_ultra_low_latency.load());
 	CT_RLOG("session_start: player Start");
 	if(!g_state->player->Start(video_cfg, chiaki_tizen::AudioConfig{}))
 	{
-		g_state->player->Stop();
-		g_state->player = nullptr;
+		RetirePlayer();
 		EmitEvent("quit", "\"reason\":\"video player failed to start\",\"isError\":true");
 		return;
 	}
@@ -1527,8 +1532,7 @@ void TeardownSession()
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(&g_state->log, "session init failed: %s", chiaki_error_string(err));
-		g_state->player->Stop();
-		g_state->player = nullptr;
+		RetirePlayer();
 		EmitEvent("quit", "\"reason\":\"session init failed\",\"isError\":true");
 		return;
 	}
@@ -1552,8 +1556,7 @@ void TeardownSession()
 		chiaki_opus_decoder_fini(&g_state->opus_decoder);
 		g_state->opus_decoder_active = false;
 		chiaki_session_fini(&g_state->session);
-		g_state->player->Stop();
-		g_state->player = nullptr;
+		RetirePlayer();
 		EmitEvent("quit", "\"reason\":\"session start failed\",\"isError\":true");
 		return;
 	}

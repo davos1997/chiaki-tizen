@@ -504,6 +504,24 @@ void EmssPlayer::PushAudioPcm(const int16_t *pcm, size_t samples_per_channel)
 			samples_per_channel, static_cast<int>(audio_session_id_));
 }
 
+void EmssPlayer::Retire()
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		running_ = false;
+		setup_pending_ = false;
+		video_codec_header_.clear();
+		video_codec_header_.shrink_to_fit();
+	}
+	if(video_track_.IsValid())
+		video_track_.SetListener(nullptr);
+	if(audio_track_.IsValid())
+		audio_track_.SetListener(nullptr);
+	source_.SetListener(nullptr);
+	media_element_.SetListener(nullptr);
+	EMSS_LOG("[emss] player retired");
+}
+
 void EmssPlayer::OnSourceDetached()
 {
 	EMSS_LOG( "[emss] source detached\n");

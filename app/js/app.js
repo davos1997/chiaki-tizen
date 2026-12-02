@@ -1089,6 +1089,28 @@ function computeBroadcastAddr(cb) {
 // ---------------------------------------------------------------------------
 // Screens & focus (D-pad navigation)
 // ---------------------------------------------------------------------------
+// Themed stream overlay. mode: 'loading' | 'leaving' | 'error'.
+function setStreamOverlay(mode, status, hint, consoleName) {
+  var ov = document.getElementById('stream-overlay');
+  if (!ov) return;
+  ov.classList.remove('hidden', 'error', 'leaving', 'loading');
+  ov.classList.add(mode);
+  document.getElementById('stream-status').textContent = status || '';
+  var hintEl = document.getElementById('stream-hint');
+  if (hintEl) hintEl.textContent = hint || '';
+  var nameEl = document.getElementById('stream-console-name');
+  if (nameEl && consoleName !== undefined) nameEl.textContent = consoleName || '';
+  if (mode !== 'error') clearOverlayLog();
+}
+
+// Friendly name for a saved console entry (nickname / discovered name / type).
+function streamConsoleName(entry) {
+  if (!entry) return '';
+  var d = state.discovered[entry.host];
+  try { return consoleDisplayName(entry.host, d, [entry]) || ''; }
+  catch (e) { return entry.nickname || (entry.ps5 ? 'PS5' : 'PS4'); }
+}
+
 // Fully release the <video> element the stream used. In the low-latency
 // playback modes the TV keeps its hardware video layer — showing black plus
 // the last stream screen — on top of the UI until the element is released, so
@@ -1709,10 +1731,8 @@ function connectSavedConsole(entry) {
   if (waited < DISCOVERY_GRACE_MS) {
     var remaining = DISCOVERY_GRACE_MS - waited;
     show('stream');
-    var ov = document.getElementById('stream-overlay');
-    ov.classList.remove('hidden', 'error');
-    document.getElementById('stream-status').textContent =
-      'Looking for console on your network\u2026';
+    setStreamOverlay('loading', 'Looking for your console\u2026',
+      'Press Back to cancel', streamConsoleName(entry));
     var deadline = Date.now() + remaining;
     (function poll() {
       if (state.discovered[entry.host]) {
@@ -1743,9 +1763,8 @@ function startRemoteStream(saved) {
   show('stream');
   var video = document.getElementById('stream-video');
   video.muted = false; video.volume = 1.0;
-  var overlay = document.getElementById('stream-overlay');
-  overlay.classList.remove('hidden', 'error');
-  document.getElementById('stream-status').textContent = 'Connecting over the internet…';
+  setStreamOverlay('loading', 'Connecting over the internet\u2026',
+    'Press Back to cancel', streamConsoleName(saved));
   state.currentHost = host;
   state.currentIsPs5 = ps5;
   state.currentIsRemote = true;
@@ -2671,9 +2690,8 @@ function startStream(saved) {
   var video = document.getElementById('stream-video');
   video.muted = false;
   video.volume = 1.0;
-  var overlay = document.getElementById('stream-overlay');
-  overlay.classList.remove('hidden', 'error');
-  document.getElementById('stream-status').textContent = 'Connecting\u2026';
+  setStreamOverlay('loading', 'Connecting\u2026', 'Press Back to cancel',
+    streamConsoleName(saved));
 
   state.currentHost = host;
   state.currentIsPs5 = ps5;
@@ -2724,8 +2742,8 @@ function stopStream() {
   stopGamepadLoop();
   closeHud();
   C.sessionStop();
-  show('consoles');
-  renderConsoleList();
+  setStreamOverlay('leaving', 'Disconnecting\u2026', 'Returning to your consoles');
+  setTimeout(leaveDeadStream, 1400);
 }
 
 function onStreamConnected() {
@@ -2756,13 +2774,24 @@ function onStreamQuit(ev) {
   state.currentVideoProfile = null;
   stopGamepadLoop();
   closeHud();
-  var overlay = document.getElementById('stream-overlay');
-  overlay.classList.remove('hidden');
-  overlay.classList.add('error');
-  document.getElementById('stream-status').textContent =
-    'Disconnected: ' + friendlyQuitReason(ev.reason) + ' \u2014 press Back to return';
-  showRecentLogOnOverlay();
-  setTimeout(leaveDeadStream, 2500);
+  if (isNormalQuit(ev)) {
+    // Console went to rest mode / closed Remote Play: calm themed exit.
+    setStreamOverlay('leaving', 'Disconnecting\u2026',
+      friendlyQuitReason(ev.reason) + ' \u00b7 returning to your consoles');
+    setTimeout(leaveDeadStream, 2200);
+  } else {
+    // Real error: keep it on screen longer with the recent log for a photo.
+    setStreamOverlay('error', 'Disconnected: ' + friendlyQuitReason(ev.reason),
+      'Press Back to return');
+    showRecentLogOnOverlay();
+    setTimeout(leaveDeadStream, 6000);
+  }
+}
+
+// Console-side shutdowns that aren't failures (rest mode, Remote Play closed).
+function isNormalQuit(ev) {
+  var r = (ev && ev.reason) || '';
+  return /Remote has disconnected|Server shut down|stopped/i.test(r);
 }
 
 // Show the last log lines under the overlay text (large enough to photograph),
@@ -2788,7 +2817,8 @@ function clearOverlayLog() {
 // Console went to rest mode / closed the stream: chiaki's wording is technical.
 function friendlyQuitReason(reason) {
   if (!reason) return 'unknown';
-  if (/Remote has disconnected/i.test(reason)) return 'the console ended the session';
+  if (/Server shut down/i.test(reason)) return 'Console went to rest mode or closed Remote Play';
+  if (/Remote has disconnected/i.test(reason)) return 'The console ended the session';
   return reason;
 }
 

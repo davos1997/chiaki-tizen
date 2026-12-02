@@ -428,9 +428,28 @@
 <section id="screen-stream" class="screen">
   <!-- EMSS renders onto this element in kMediaElement mode -->
   <video id="stream-video" autoplay></video>
-  <div id="stream-overlay" class="stream-overlay">
-    <div class="spinner" aria-hidden="true"></div>
-    <p id="stream-status">Connecting&hellip;</p>
+  <div id="stream-overlay" class="stream-overlay loading">
+    <!-- Themed connect/disconnect screen: deep-blue ambient light, drifting
+         particles and a pulsing ring. Original artwork - no Sony logos or
+         controller symbols. -->
+    <div class="ps-bg" aria-hidden="true">
+      <div class="ps-light l1"></div>
+      <div class="ps-light l2"></div>
+      <div class="ps-light l3"></div>
+      <div class="ps-wave"></div>
+      <div class="ps-particles">
+        <span></span><span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span>
+      </div>
+    </div>
+    <div class="ps-center">
+      <div class="ps-ring" aria-hidden="true"><i></i><i></i><b></b></div>
+      <p id="stream-console-name" class="ps-console"></p>
+      <p id="stream-status">Connecting&hellip;</p>
+      <div class="ps-progress" aria-hidden="true"><span></span></div>
+      <p id="stream-hint" class="ps-hint">Press Back to cancel</p>
+    </div>
   </div>
   <div id="bitrate-overlay" class="bitrate-overlay hidden" aria-label="Bitrate overlay">
     <span id="bitrate-overlay-value">Bitrate: waiting</span>
@@ -524,7 +543,7 @@
       window.__ctPrevRun = null;
       var panel = document.createElement('div');
       panel.id = 'ct-crash-panel';
-      panel.style.cssText = 'position:fixed;inset:0;z-index:100000;background:#0b0f17;color:#e8eefc;' +
+      panel.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:100000;background:#0b0f17;color:#e8eefc;' +
         'padding:28px 40px;box-sizing:border-box;font-family:monospace;overflow:hidden;';
       var b = prev.build || {};
       var head = document.createElement('div');

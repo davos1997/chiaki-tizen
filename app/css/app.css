@@ -767,3 +767,135 @@ h2 { font-size: 52px; font-weight: 300; margin-bottom: 16px; letter-spacing: 0.0
 .debug-log-target label { margin: 0; }
 .debug-log-target .status { flex-basis: 100%; text-align: right; margin: 0; min-height: 0; }
 .settings-panel.psn-page > .debug-log-target { display: none; }
+
+
+/* =====================================================================
+   Themed stream loading / disconnect screen
+   ===================================================================== */
+.stream-overlay {
+  background: radial-gradient(1400px 900px at 50% 40%, #0a3a8c 0%, #062460 38%, #020b22 78%, #01050f 100%);
+  overflow: hidden;
+  gap: 0;
+}
+.stream-overlay .spinner { display: none; }
+.ps-bg { position: absolute; top: 0; right: 0; bottom: 0; left: 0; pointer-events: none; overflow: hidden; }
+.ps-light {
+  position: absolute; border-radius: 50%; opacity: 0.55;
+  will-change: transform;
+}
+.ps-light.l1 {
+  width: 1300px; height: 1300px; left: -380px; top: -520px;
+  background: radial-gradient(circle, rgba(64,150,255,0.55) 0%, rgba(64,150,255,0) 62%);
+  animation: ps-drift-a 14s ease-in-out infinite alternate;
+}
+.ps-light.l2 {
+  width: 1100px; height: 1100px; right: -340px; bottom: -520px;
+  background: radial-gradient(circle, rgba(0,190,255,0.40) 0%, rgba(0,190,255,0) 60%);
+  animation: ps-drift-b 17s ease-in-out infinite alternate;
+}
+.ps-light.l3 {
+  width: 900px; height: 900px; left: 50%; top: 50%; margin: -450px 0 0 -450px;
+  background: radial-gradient(circle, rgba(120,170,255,0.30) 0%, rgba(120,170,255,0) 58%);
+  animation: ps-breathe 6s ease-in-out infinite;
+}
+.ps-wave {
+  position: absolute; left: -10%; right: -10%; bottom: -120px; height: 520px;
+  background:
+    radial-gradient(1200px 260px at 30% 100%, rgba(80,170,255,0.22), transparent 70%),
+    radial-gradient(1000px 220px at 75% 100%, rgba(0,210,255,0.16), transparent 70%);
+  animation: ps-wave 10s ease-in-out infinite alternate;
+  will-change: transform;
+}
+.ps-particles span {
+  position: absolute; bottom: -20px; width: 6px; height: 6px; border-radius: 50%;
+  background: rgba(190,225,255,0.85);
+  box-shadow: 0 0 12px 3px rgba(120,190,255,0.55);
+  opacity: 0;
+  animation: ps-rise 9s linear infinite;
+  will-change: transform, opacity;
+}
+.ps-particles span:nth-child(1)  { left: 6%;  animation-delay: 0s;   animation-duration: 10s; }
+.ps-particles span:nth-child(2)  { left: 13%; animation-delay: 2.4s; animation-duration: 8s;  transform: scale(0.6); }
+.ps-particles span:nth-child(3)  { left: 21%; animation-delay: 5.1s; animation-duration: 11s; }
+.ps-particles span:nth-child(4)  { left: 29%; animation-delay: 1.2s; animation-duration: 9s;  }
+.ps-particles span:nth-child(5)  { left: 37%; animation-delay: 6.3s; animation-duration: 12s; }
+.ps-particles span:nth-child(6)  { left: 45%; animation-delay: 3.3s; animation-duration: 8.5s; }
+.ps-particles span:nth-child(7)  { left: 53%; animation-delay: 0.7s; animation-duration: 10.5s; }
+.ps-particles span:nth-child(8)  { left: 61%; animation-delay: 4.4s; animation-duration: 9.5s; }
+.ps-particles span:nth-child(9)  { left: 68%; animation-delay: 7.2s; animation-duration: 11.5s; }
+.ps-particles span:nth-child(10) { left: 75%; animation-delay: 2.0s; animation-duration: 8s;  }
+.ps-particles span:nth-child(11) { left: 82%; animation-delay: 5.6s; animation-duration: 10s; }
+.ps-particles span:nth-child(12) { left: 88%; animation-delay: 1.6s; animation-duration: 12s; }
+.ps-particles span:nth-child(13) { left: 93%; animation-delay: 3.9s; animation-duration: 9s;  }
+.ps-particles span:nth-child(14) { left: 98%; animation-delay: 6.8s; animation-duration: 11s; }
+
+.ps-center {
+  position: relative; z-index: 1;
+  display: flex; flex-direction: column; align-items: center;
+  text-align: center;
+}
+.ps-ring { position: relative; width: 168px; height: 168px; margin-bottom: 46px; }
+.ps-ring i, .ps-ring b { position: absolute; top: 0; right: 0; bottom: 0; left: 0; border-radius: 50%; }
+.ps-ring i:nth-child(1) {
+  border: 3px solid rgba(140,195,255,0.18);
+}
+.ps-ring i:nth-child(2) {
+  border: 3px solid transparent;
+  border-top-color: #9fd0ff; border-right-color: rgba(159,208,255,0.35);
+  animation: spin 1.4s cubic-bezier(.55,.15,.45,.85) infinite;
+  box-shadow: 0 0 28px rgba(80,160,255,0.35);
+}
+.ps-ring b {
+  top: 44px; right: 44px; bottom: 44px; left: 44px;
+  background: radial-gradient(circle, rgba(220,240,255,0.95) 0%, rgba(120,190,255,0.55) 40%, rgba(60,140,255,0) 72%);
+  animation: ps-pulse 2.2s ease-in-out infinite;
+}
+.ps-console {
+  margin: 0 0 10px; font-size: 26px; letter-spacing: 0.32em; text-transform: uppercase;
+  color: rgba(170,205,255,0.8); min-height: 1em;
+}
+#stream-status {
+  margin: 0; font-size: 46px; font-weight: 300; letter-spacing: 0.03em; color: #f2f7ff;
+  text-shadow: 0 2px 24px rgba(40,120,255,0.45);
+}
+.ps-progress {
+  position: relative; width: 420px; height: 4px; margin: 38px 0 28px;
+  border-radius: 2px; overflow: hidden; background: rgba(140,190,255,0.16);
+}
+.ps-progress span {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 34%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, rgba(120,190,255,0), #a9d6ff, rgba(120,190,255,0));
+  animation: ps-sweep 1.6s ease-in-out infinite;
+}
+.ps-hint { margin: 0; font-size: 22px; letter-spacing: 0.06em; color: rgba(170,195,235,0.65); }
+
+/* Disconnecting: same scene, cooler and calmer, ring slows down. */
+.stream-overlay.leaving {
+  background: radial-gradient(1400px 900px at 50% 40%, #0b2c66 0%, #051a45 40%, #020a1d 78%, #01040c 100%);
+}
+.stream-overlay.leaving .ps-ring i:nth-child(2) { animation-duration: 2.6s; }
+.stream-overlay.leaving .ps-light { opacity: 0.38; }
+
+/* Error: keep the scene, swap the ring for a calm static mark. */
+.stream-overlay.error .ps-ring i:nth-child(2) { animation: none; border-top-color: #ff7aa8; border-right-color: rgba(255,122,168,0.3); box-shadow: none; }
+.stream-overlay.error .ps-ring b { background: radial-gradient(circle, rgba(255,190,210,0.9) 0%, rgba(255,110,160,0.4) 45%, rgba(255,110,160,0) 72%); animation: none; }
+.stream-overlay.error .ps-progress { visibility: hidden; }
+.stream-overlay.error #stream-status { color: #ffd2e1; font-size: 38px; }
+
+/* Older/slow TVs: performance mode freezes the decorative motion. */
+body.perf-ui .ps-light, body.perf-ui .ps-wave, body.perf-ui .ps-particles span { animation: none; }
+body.perf-ui .ps-particles { display: none; }
+
+@keyframes ps-drift-a { from { transform: translate(0, 0); } to { transform: translate(260px, 140px); } }
+@keyframes ps-drift-b { from { transform: translate(0, 0); } to { transform: translate(-240px, -120px); } }
+@keyframes ps-breathe { 0%, 100% { transform: scale(0.9); opacity: 0.35; } 50% { transform: scale(1.08); opacity: 0.6; } }
+@keyframes ps-wave { from { transform: translateX(-60px); } to { transform: translateX(60px); } }
+@keyframes ps-rise {
+  0%   { transform: translateY(0) scale(0.7); opacity: 0; }
+  12%  { opacity: 0.9; }
+  80%  { opacity: 0.5; }
+  100% { transform: translateY(-1120px) scale(1.1); opacity: 0; }
+}
+@keyframes ps-pulse { 0%, 100% { transform: scale(0.82); opacity: 0.75; } 50% { transform: scale(1.06); opacity: 1; } }
+@keyframes ps-sweep { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }

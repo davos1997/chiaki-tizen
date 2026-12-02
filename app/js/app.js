@@ -335,8 +335,14 @@ function setPersistentBackupStatus(status, err) {
       (persistentBackupLastError ? ': ' + persistentBackupLastError : ''));
 }
 
+// The extra backup of saved data to TV storage (tizen.filesystem, only used
+// to survive an uninstall/reinstall) crashes the whole app on some TVs: on-TV
+// crash logs end at "backup: write begin" right after the first pairing and
+// shortly after launch. Normal saving (localStorage) is unaffected, so the
+// filesystem backup is disabled.
+var PERSISTENT_BACKUP_ENABLED = false;
 function persistentBackupAvailable() {
-  return !!(window.tizen && tizen.filesystem);
+  return PERSISTENT_BACKUP_ENABLED && !!(window.tizen && tizen.filesystem);
 }
 
 function hasLocalIdentityState() {

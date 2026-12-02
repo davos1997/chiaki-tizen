@@ -909,8 +909,22 @@ window.ChiakiTizen = {
   },
 
   _onModuleStatus: function(text) {
-    var failed = /failed|abort|bad memory|exception|^\[error\]|^\[promise\]/i.test(String(text));
-    if (failed) setFailureStage('module-runtime', String(text));
+    text = String(text);
+    // Only real runtime failures count. Our own [stage]/diagnostic lines and
+    // informational chiaki logs (e.g. "Discovery failed to bind port 9304,
+    // trying one higher") must not: recording them as a failure produced a
+    // new "[stage] ..." status line containing "failed", which was recorded
+    // again, endlessly, with an ever-growing string until the app ran out of
+    // memory and was killed (the crash when waking the console).
+    var ownLine = /\[(stage|mark|ui|key|route|trace)\]/.test(text);
+    var infoLog = /\[chiaki:[IVD]\]/.test(text);
+    var failed = !ownLine && !infoLog &&
+      /failed|abort|bad memory|exception|^\[error\]|^\[promise\]/i.test(text);
+    if (failed && !this._inFailure) {
+      this._inFailure = true;
+      try { setFailureStage('module-runtime', text.slice(0, 300)); }
+      finally { this._inFailure = false; }
+    }
     setModuleStatus(text, failed);
   }
 };
@@ -3077,6 +3091,7 @@ function populateHud() {
 // with the TV remote as a minimal fallback.
 // ---------------------------------------------------------------------------
 function startGamepadLoop() {
+  startUiGamepadNav();
   var AXIS = 32767;
   function poll() {
     if (!state.streaming) return;
@@ -3126,6 +3141,73 @@ function stopGamepadLoop() {
   state.gamepadTimer = null;
   state.remoteButtons = 0;
   stopRumble();
+}
+
+// ---------------------------------------------------------------------------
+// Controller navigation for the app's own screens.
+// Before the first stream the TV turns a paired controller's buttons into
+// arrow/Enter key presses. Once the stream has used the Gamepad API, the TV
+// stops doing that, so after disconnecting the controller couldn't drive the
+// menus. From then on, poll the controller here and feed the same key
+// handler: D-pad / left stick = arrows, Cross = OK, Circle = Back.
+// (Not started before the first stream, to avoid double inputs while the
+// TV's own key emulation is still active.)
+// ---------------------------------------------------------------------------
+var uiPad = { running: false, held: {}, nextRepeat: {} };
+function startUiGamepadNav() {
+  if (uiPad.running || !navigator.getGamepads) return;
+  uiPad.running = true;
+  var MAP = [
+    { key: KEY.UP,    test: function(gp) { return btn(gp, 12) || (gp.axes[1] || 0) < -0.6; } },
+    { key: KEY.DOWN,  test: function(gp) { return btn(gp, 13) || (gp.axes[1] || 0) > 0.6; } },
+    { key: KEY.LEFT,  test: function(gp) { return btn(gp, 14) || (gp.axes[0] || 0) < -0.6; } },
+    { key: KEY.RIGHT, test: function(gp) { return btn(gp, 15) || (gp.axes[0] || 0) > 0.6; } },
+    { key: KEY.ENTER, test: function(gp) { return btn(gp, 0); }, noRepeat: true },
+    { key: KEY.BACK,  test: function(gp) { return btn(gp, 1); }, noRepeat: true }
+  ];
+  function btn(gp, i) { return !!(gp.buttons[i] && gp.buttons[i].pressed); }
+  function press(code) {
+    var panel = document.getElementById('ct-crash-panel');
+    if (panel) {
+      if (code === KEY.ENTER || code === KEY.BACK) panel.parentNode.removeChild(panel);
+      return;
+    }
+    try {
+      handleAppKey({ keyCode: code, preventDefault: function() {}, stopPropagation: function() {},
+        target: document.activeElement, synthetic: true });
+    } catch (e) {}
+  }
+  function poll() {
+    requestAnimationFrame(poll);
+    if (state.streaming) { uiPad.wasStreaming = true; return; } // the stream owns the pad
+    var pads = navigator.getGamepads();
+    var gp = null;
+    for (var i = 0; i < pads.length; i++) if (pads[i]) { gp = pads[i]; break; }
+    if (!gp) { uiPad.held = {}; return; }
+    var now = Date.now();
+    if (uiPad.wasStreaming) {
+      // Just left a stream: buttons still held from the game must not
+      // trigger menu actions; they count once released and pressed again.
+      uiPad.wasStreaming = false;
+      for (var h = 0; h < MAP.length; h++) uiPad.held[MAP[h].key] = MAP[h].test(gp);
+      return;
+    }
+    for (var m = 0; m < MAP.length; m++) {
+      var entry = MAP[m];
+      var down = entry.test(gp);
+      if (down && !uiPad.held[entry.key]) {
+        uiPad.held[entry.key] = true;
+        uiPad.nextRepeat[entry.key] = now + 450;
+        press(entry.key);
+      } else if (down && !entry.noRepeat && now >= uiPad.nextRepeat[entry.key]) {
+        uiPad.nextRepeat[entry.key] = now + 140;
+        press(entry.key);
+      } else if (!down) {
+        uiPad.held[entry.key] = false;
+      }
+    }
+  }
+  requestAnimationFrame(poll);
 }
 
 // ---------------------------------------------------------------------------
@@ -3190,7 +3272,8 @@ REMOTE_MAP[KEY.PLAY] = BTN.OPTIONS;
 // ---------------------------------------------------------------------------
 // Global key handling
 // ---------------------------------------------------------------------------
-document.addEventListener('keydown', function(e) {
+document.addEventListener('keydown', handleAppKey);
+function handleAppKey(e) {
   var code = e.keyCode;
   if (window.__ctRemoteLog && window.__ctReport)
     window.__ctReport('key', code + ' screen=' + state.screen + ' streaming=' + state.streaming);
@@ -3326,7 +3409,7 @@ document.addEventListener('keydown', function(e) {
       }
       break;
   }
-});
+}
 
 document.addEventListener('keyup', function(e) {
   if (state.screen === 'stream' && REMOTE_MAP[e.keyCode] !== undefined)

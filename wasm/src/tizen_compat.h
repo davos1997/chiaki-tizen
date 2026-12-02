@@ -34,6 +34,12 @@
 extern "C" {
 #endif
 
+// Asynchronous log line to the UI (defined in bridge.cc). Never use stderr from
+// socket code: stderr output from a thread is a synchronous round-trip to the
+// UI thread, which can deadlock with the Tizen socket layer's own synchronous
+// round-trips on every socket create/close.
+void ct_async_logf(const char *fmt, ...);
+
 // Forward-declared so item 1 (socket()) below can tune/log SO_RCVBUF on every
 // socket chiaki-ng opens; full definitions are in section 5.
 static inline void ct_debug_tune_socket(int fd, int domain, int type, int protocol);
@@ -173,13 +179,13 @@ static inline void ct_debug_tune_socket(int fd, int domain, int type, int protoc
 		int r = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &requested, sizeof(requested));
 		int e = r == 0 ? 0 : errno;
 		int after = ct_debug_get_rcvbuf(fd);
-		fprintf(stderr,
+		ct_async_logf(
 			"[ct_sock] fd=%d udp rcvbuf before=%d request=%d result=%d errno=%d after=%d proto=%d\n",
 			fd, before, requested, r, e, after, protocol);
 	}
 	else
 	{
-		fprintf(stderr, "[ct_sock] fd=%d type=%d proto=%d SO_RCVBUF=%d bytes\n",
+		ct_async_logf( "[ct_sock] fd=%d type=%d proto=%d SO_RCVBUF=%d bytes\n",
 			fd, clean_type, protocol, before);
 	}
 }
@@ -193,8 +199,10 @@ static inline void ct_debug_tune_socket(int fd, int domain, int type, int protoc
 static inline ssize_t ct_debug_recv(int sockfd, void *buf, size_t len, int flags)
 {
 	ssize_t n = recv(sockfd, buf, len, flags);
+	if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == 6))
+		return n;
 	if(n <= 0)
-		fprintf(stderr, "[ct_sock] recv fd=%d len=%zu -> %zd errno=%d (%s)\n",
+		ct_async_logf( "[ct_sock] recv fd=%d len=%zu -> %zd errno=%d (%s)\n",
 			sockfd, len, n, errno, strerror(errno));
 	return n;
 }
@@ -203,8 +211,10 @@ static inline ssize_t ct_debug_recvfrom(int sockfd, void *buf, size_t len, int f
 	struct sockaddr *src_addr, socklen_t *addrlen)
 {
 	ssize_t n = recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+	if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == 6))
+		return n;
 	if(n <= 0)
-		fprintf(stderr, "[ct_sock] recvfrom fd=%d len=%zu flags=0x%x -> %zd errno=%d (%s)\n",
+		ct_async_logf( "[ct_sock] recvfrom fd=%d len=%zu flags=0x%x -> %zd errno=%d (%s)\n",
 			sockfd, len, flags, n, errno, strerror(errno));
 	return n;
 }
@@ -212,8 +222,10 @@ static inline ssize_t ct_debug_recvfrom(int sockfd, void *buf, size_t len, int f
 static inline ssize_t ct_debug_recvmsg(int sockfd, struct msghdr *msg, int flags)
 {
 	ssize_t n = recvmsg(sockfd, msg, flags);
+	if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == 6))
+		return n;
 	if(n <= 0)
-		fprintf(stderr, "[ct_sock] recvmsg fd=%d flags=0x%x -> %zd errno=%d (%s)\n",
+		ct_async_logf( "[ct_sock] recvmsg fd=%d flags=0x%x -> %zd errno=%d (%s)\n",
 			sockfd, flags, n, errno, strerror(errno));
 	return n;
 }

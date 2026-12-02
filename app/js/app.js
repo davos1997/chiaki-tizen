@@ -1047,10 +1047,22 @@ function setDebugLogStatus(text, isErr) {
 // Every JS log line also goes into the native trace (which is saved to
 // IndexedDB by a background thread, independent of this UI thread). Native
 // chiaki/emss lines are already in it, so they're skipped here.
+// Calls into wasm are deferred to a microtask: this can be reached from code
+// running inside Emscripten's proxied-call processing (see index.html).
+var traceQueue = [], traceScheduled = false;
 function traceLine(line) {
   line = String(line);
   if (/\[(chiaki:|emss\])/.test(line)) return;
-  C.debugLog(line.slice(0, 190));
+  traceQueue.push(line.slice(0, 190));
+  if (traceQueue.length > 400) traceQueue.splice(0, traceQueue.length - 400);
+  if (traceScheduled) return;
+  traceScheduled = true;
+  Promise.resolve().then(function() {
+    traceScheduled = false;
+    var lines = traceQueue;
+    traceQueue = [];
+    for (var i = 0; i < lines.length; i++) C.debugLog(lines[i]);
+  });
 }
 
 function initNetworkDebugLog() {

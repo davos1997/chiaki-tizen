@@ -4,13 +4,14 @@
 #include <cstring>
 
 extern "C" void ct_ntrace(const char *msg);
+extern "C" void ct_async_logf(const char *fmt, ...);
 // Mirror each log line into the native trace first: stderr output from a
 // thread is handed to the UI thread and blocks if that thread is frozen.
 #define EMSS_LOG(...) do { \
 	char _el[200]; std::snprintf(_el, sizeof(_el), __VA_ARGS__); \
 	size_t _n = std::strlen(_el); if(_n && _el[_n-1] == '\n') _el[_n-1] = 0; \
 	ct_ntrace(_el + (std::strncmp(_el, "[emss] ", 7) == 0 ? 7 : 0)); \
-	std::fprintf(stderr, "%s\n", _el); \
+	ct_async_logf("%s", _el); \
 } while(0)
 
 #include <cstdio>

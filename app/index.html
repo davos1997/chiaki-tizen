@@ -485,6 +485,54 @@
 <!-- WASM module (Samsung Emscripten output), placed here by build.sh -->
 <script>
   // -------------------------------------------------------------------------
+  // Native -> UI hand-off queue.
+  // The wasm side posts events / log lines asynchronously; they arrive while
+  // Emscripten is processing proxied calls on this thread, where it refuses to
+  // process any further proxied calls. Running app code there (which calls
+  // back into wasm and can wait on locks) deadlocked against the Tizen socket
+  // layer's synchronous socket create/close round-trips. So nothing runs
+  // here directly: items are queued and handled from a microtask, after the
+  // proxied-call processing has returned. Order is preserved.
+  // -------------------------------------------------------------------------
+  (function() {
+    var q = [], scheduled = false;
+    function deliver(it) {
+      if (it.k === 0) {
+        if (window.ChiakiTizen && window.ChiakiTizen._onEvent) {
+          window.ChiakiTizen._onEvent(it.s);
+        } else if ((it.tries = (it.tries || 0) + 1) < 200) {
+          // app.js not loaded yet: keep the event, retry shortly.
+          setTimeout(function() { q.push(it); schedule(); }, 25);
+        }
+      } else if (it.k === 1) {
+        if (typeof Module !== 'undefined' && Module.printErr) Module.printErr(it.s);
+        else if (window.console) console.log(it.s);
+      } else if (it.k === 2) {
+        if (typeof window.__ctReport === 'function') window.__ctReport('ct_init', it.s);
+      }
+    }
+    function drain() {
+      scheduled = false;
+      var items = q;
+      q = [];
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it.free) { try { it.free(); } catch (e) {} it.free = null; }
+        try { deliver(it); } catch (e) { if (window.console) console.log('native item failed', e); }
+      }
+    }
+    function schedule() {
+      if (scheduled) return;
+      scheduled = true;
+      Promise.resolve().then(drain);
+    }
+    window.__ctDeferNative = function(kind, str, free) {
+      q.push({ k: kind, s: str, free: free });
+      schedule();
+    };
+  })();
+
+  // -------------------------------------------------------------------------
   // Crash/freeze log that survives the app dying.
   // The last lines of the log are saved to localStorage as they happen
   // (immediately for important markers). A "running" flag is set at launch

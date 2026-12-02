@@ -28,6 +28,7 @@
 #include <memory>
 #include <functional>
 #include <thread>
+#include <cstdarg>
 #include <mutex>
 #include <deque>
 #include <algorithm>
@@ -59,10 +60,8 @@
 // scope is `self`), so this has to cross back to the main thread the same
 // way EmitJson() below already does. Remove once the "unreachable" crash
 // inside ct_init()'s call chain is diagnosed.
-#define CT_CHECKPOINT(msg) MAIN_THREAD_ASYNC_EM_ASM({ \
-		if (typeof __ctReport === 'function') \
-			__ctReport('ct_init', UTF8ToString($0)); \
-	}, msg)
+extern "C" void ct_post_to_js(int kind, const char *s);
+#define CT_CHECKPOINT(msg) ct_post_to_js(2, (msg))
 // TEMPORARY: every ct_* entry point except ct_init() is called directly via
 // Module.cwrap from JS UI handlers (button presses, etc.), i.e. on the real
 // browser main thread — not the pthread worker main()/ct_init() run on.
@@ -100,6 +99,51 @@
 #define CT_CHECKPOINT(msg) do {} while(0)
 #define CT_DISPATCH_TO_WORKER(trampoline, argsPtr) (trampoline)((void *)(argsPtr))
 #endif
+
+// ---------------------------------------------------------------------------
+// Native -> UI hand-off. ALWAYS asynchronous, with a heap copy that the UI
+// frees. The UI side (window.__ctDeferNative in index.html) does not run the
+// handler immediately: it queues it and runs it from a microtask, i.e. after
+// Emscripten's proxied-call processing has returned. Running app JS (which
+// calls back into wasm and may wait on locks) inside that processing, where
+// Emscripten refuses to process further proxied calls, is what deadlocked
+// against the Tizen socket layer's synchronous socket create/close calls.
+// kind: 0 = event JSON, 1 = log line, 2 = ct_init checkpoint.
+// ---------------------------------------------------------------------------
+extern "C" void ct_post_to_js(int kind, const char *s)
+{
+#ifdef __EMSCRIPTEN__
+	if(!s)
+		return;
+	char *heap = strdup(s);
+	if(!heap)
+		return;
+	MAIN_THREAD_ASYNC_EM_ASM({
+		var s = UTF8ToString($0);
+		var p = $0;
+		var f = _free;
+		if (typeof window !== 'undefined' && window.__ctDeferNative)
+			window.__ctDeferNative($1, s, function() { f(p); });
+		else
+			f(p);
+	}, heap, kind);
+#else
+	std::fprintf(stderr, "%s\n", s);
+#endif
+}
+
+extern "C" void ct_async_logf(const char *fmt, ...)
+{
+	char buf[600];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	size_t n = std::strlen(buf);
+	while(n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		buf[--n] = 0;
+	ct_post_to_js(1, buf);
+}
 
 namespace
 {
@@ -153,14 +197,14 @@ void EmitJson(const std::string &json)
 	// could complete on the C++ side but never actually arrive in JS.
 	// MAIN_THREAD_EM_ASM blocks this worker until the main thread has
 	// actually finished running the callback, keeping json alive throughout.
-	MAIN_THREAD_EM_ASM({
-		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
-			window.ChiakiTizen._onEvent(UTF8ToString($0));
-	}, json.c_str());
-	if(trace)
-		rlog::Push("emit", "<- JS " + ev_type + " returned");
+	// Asynchronous hand-off of a heap copy (see ct_post_to_js). This used to
+	// be a synchronous MAIN_THREAD_EM_ASM, which ran the app's JS handlers
+	// *inside* Emscripten's proxied-call processing on the UI thread; any
+	// lock wait there stalls all proxied calls - including the Tizen socket
+	// layer's synchronous create/close round-trips - and froze the app.
+	ct_post_to_js(0, json.c_str());
 #else
-	std::fprintf(stderr, "[event] %s\n", json.c_str());
+	ct_async_logf( "[event] %s\n", json.c_str());
 #endif
 }
 
@@ -499,13 +543,7 @@ void rlog::ReportStatus(bool ok, const std::string &reason)
 	// thread can never block the log sender.
 	std::string json = std::string("{\"type\":\"debugLogStatus\",\"ok\":") +
 		(ok ? "true" : "false") + ",\"reason\":\"" + r + "\"}";
-	char *heap = strdup(json.c_str());
-	MAIN_THREAD_ASYNC_EM_ASM({
-		var s = UTF8ToString($0);
-		_free($0);
-		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
-			window.ChiakiTizen._onEvent(s);
-	}, heap);
+	ct_post_to_js(0, json.c_str());
 }
 
 #define CT_RLOG(...) do { \
@@ -548,11 +586,11 @@ void LogCb(ChiakiLogLevel level, const char *msg, void *user)
 	{
 		unsigned count = suppressed_transport_logs.fetch_add(1, std::memory_order_relaxed) + 1;
 		if((count & 0x7f) == 0)
-			std::fprintf(stderr, "[chiaki:%c] suppressed %u repeated stream recovery logs\n",
+			ct_async_logf( "[chiaki:%c] suppressed %u repeated stream recovery logs\n",
 				chiaki_log_level_char(level), count);
 		return;
 	}
-	std::fprintf(stderr, "[chiaki:%c] %s\n", chiaki_log_level_char(level), msg);
+	ct_async_logf( "[chiaki:%c] %s\n", chiaki_log_level_char(level), msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -606,7 +644,7 @@ bool VideoSampleCb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool fram
 		state->frames_lost_total += static_cast<uint64_t>(frames_lost);
 	if(!ok || frames_lost || frame_recovered)
 	{
-		std::fprintf(stderr,
+		ct_async_logf(
 			"[ct_av] video sample issue size=%zu ok=%d lost=%d recovered=%d\n",
 			buf_size, ok ? 1 : 0, frames_lost, frame_recovered ? 1 : 0);
 		char fields[160];
@@ -1322,13 +1360,7 @@ void ReleasePlayer()
 	}
 	// Asynchronous: never make the worker wait on the UI thread during
 	// teardown (a synchronous hand-off here is a deadlock risk).
-	char *heap = strdup("{\"type\":\"videoReleased\"}");
-	MAIN_THREAD_ASYNC_EM_ASM({
-		var s = UTF8ToString($0);
-		_free($0);
-		if(typeof window !== 'undefined' && window.ChiakiTizen && window.ChiakiTizen._onEvent)
-			window.ChiakiTizen._onEvent(s);
-	}, heap);
+	ct_post_to_js(0, "{\"type\":\"videoReleased\"}");
 }
 
 // Worker-thread only. Fully tears down the current session (if any) so the
